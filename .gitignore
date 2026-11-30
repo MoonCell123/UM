@@ -5,3 +5,4 @@ output/
 dataset/BLCA/
 tests/
 tmp/
+contrast_method/
