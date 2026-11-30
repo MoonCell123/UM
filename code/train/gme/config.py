@@ -175,7 +175,7 @@ def parse_args() -> argparse.Namespace:
         "--teacher-epochs",
         type=int,
         default=20,
-        help="Maximum mean-fusion teacher epochs when --routing-mode=teacher_student.",
+        help="Maximum Stage-1 mean-fusion epochs; always trained as a candidate in teacher_student mode.",
     )
     parser.add_argument("--teacher-patience", type=int, default=5)
     parser.add_argument("--teacher-lr", type=float, default=1e-4)

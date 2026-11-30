@@ -179,6 +179,7 @@ def build_model(run_config: Mapping[str, object], checkpoint_payload: Mapping[st
     missing = [name for name in missing if not name.startswith("interaction_")]
     if missing:
         raise ValueError(f"Checkpoint is missing model parameters: {missing}")
+    model.selected_stage = str(checkpoint_payload.get("selected_stage", "stage2"))
     model.eval()
     return model
 

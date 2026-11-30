@@ -61,6 +61,7 @@ from modules.attribution import EncoderBaselineAccumulator, replace_encoder_embe
 from modules.routing import DualConsistencyRouter
 from train.gme.profiling import move_features, profile_gme_efficiency
 from train.gme.config import parse_args
+from train.gme.selection import select_stage, validation_rank
 from utils.output_guard import allocate_run_dir, prepare_explicit_run_dir
 
 
@@ -841,9 +842,9 @@ def run_fold(
     use_teacher_student = args.routing_mode == "teacher_student"
     use_online_attribution = not use_teacher_student
     use_teacher_distillation = use_teacher_student and float(args.teacher_distill_weight) > 0.0
-    teacher_stage_required = use_teacher_student and (
-        bool(args.mean_fusion_warm_start) or use_teacher_distillation
-    )
+    # Always train a Stage-1 candidate for validation-only stage selection,
+    # including runs with neither warm start nor distillation.
+    teacher_stage_required = use_teacher_student
 
     train_ds = MultiEncoderSlideDataset(
         manifest=manifest,
@@ -947,7 +948,7 @@ def run_fold(
             eta_min=args.teacher_lr * 0.01,
         )
         teacher_best_path = fold_dir / "best_attribution_teacher.pt"
-        teacher_best_auc = -math.inf
+        teacher_best_rank = (-math.inf, -math.inf)
         teacher_no_improve = 0
         teacher_history: List[Dict[str, object]] = []
         print(
@@ -988,8 +989,9 @@ def run_fold(
                 f"loss={teacher_loss:.4f} | inner_AUC={teacher_metrics.auc:.4f} | "
                 f"inner_AUPRC={teacher_metrics.auprc:.4f}"
             )
-            if not np.isnan(teacher_metrics.auc) and teacher_metrics.auc > teacher_best_auc:
-                teacher_best_auc = teacher_metrics.auc
+            teacher_rank = validation_rank(teacher_metrics.auc, teacher_metrics.auprc)
+            if teacher_rank > teacher_best_rank:
+                teacher_best_rank = teacher_rank
                 teacher_no_improve = 0
                 torch.save({
                     "epoch": int(teacher_epoch),
@@ -1064,12 +1066,6 @@ def run_fold(
             # trainable even when teacher_freeze_projection is enabled.
             set_projection_trainable(model, True)
         del teacher
-    elif use_teacher_student:
-        print(
-            f"Fold {fold}: teacher stage skipped because mean-fusion warm start is disabled "
-            "and teacher_distill_weight=0."
-        )
-        set_projection_trainable(model, True)
     else:
         set_projection_trainable(model, True)
 
@@ -1080,7 +1076,8 @@ def run_fold(
     optimizer2 = build_stage2_optimizer(model, args)
     scheduler2 = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer2, T_max=max(args.stage2_epochs, 1), eta_min=args.lr_stage2 * 0.01)
     best_stage2_auc = -math.inf
-    best_stage2_path = fold_dir / "best_gme_model.pt"
+    best_stage2_auprc = -math.inf
+    best_stage2_path = fold_dir / "best_stage2_model.pt"
     best_stage2_metrics: EvalResult | None = None
     no_improve = 0
     stage2_history: List[Dict[str, object]] = []
@@ -1192,9 +1189,15 @@ def run_fold(
             f"F1@{DEFAULT_DECISION_THRESHOLD:g}={val_metrics.f1:.4f} | "
         )
 
-        improved = not np.isnan(val_metrics.auc) and val_metrics.auc > best_stage2_auc
+        if use_teacher_student:
+            improved = validation_rank(val_metrics.auc, val_metrics.auprc) > validation_rank(
+                best_stage2_auc, best_stage2_auprc
+            )
+        else:
+            improved = not np.isnan(val_metrics.auc) and val_metrics.auc > best_stage2_auc
         if improved:
             best_stage2_auc = val_metrics.auc
+            best_stage2_auprc = val_metrics.auprc
             best_stage2_metrics = val_metrics
             no_improve = 0
             save_checkpoint(
@@ -1243,10 +1246,42 @@ def run_fold(
                 print(f"Fold {fold}: early stopping at epoch {epoch}. Best inner Stage2 AUC={best_stage2_auc:.4f}")
                 break
 
-    if not best_stage2_path.exists():
+    selected_stage = "stage2"
+    stage1_inner_auc = None
+    stage1_inner_auprc = None
+    if use_teacher_student:
+        # Both best AUCs were measured on the identical inner_val_ds. Outer-test
+        # predictions are computed only after this decision has been finalized.
+        stage1_inner_auc = float(teacher_payload["metrics"]["auc"])
+        stage1_ap = float(teacher_payload["metrics"]["auprc"])
+        stage1_inner_auprc = stage1_ap if math.isfinite(stage1_ap) else None
+        selected_stage = select_stage(stage1_inner_auc, best_stage2_auc,
+                                      stage1_auprc=stage1_ap, stage2_auprc=best_stage2_auprc)
+    if selected_stage == "stage1":
+        selected_payload = teacher_payload
+    elif best_stage2_path.exists():
+        selected_payload = torch.load(best_stage2_path, map_location=device)
+    else:
         raise RuntimeError(f"Fold {fold}: no Stage2 checkpoint was selected on inner validation.")
-
-    selected_payload = torch.load(best_stage2_path, map_location=device)
+    model.selected_stage = selected_stage
+    stage_selection = {
+        "selected_stage": selected_stage,
+        "stage1_inner_auc": stage1_inner_auc,
+        "stage1_inner_auprc": stage1_inner_auprc,
+        "stage2_inner_auc": float(best_stage2_auc) if math.isfinite(best_stage2_auc) else None,
+        "stage2_inner_auprc": float(best_stage2_auprc) if math.isfinite(best_stage2_auprc) else None,
+        "selection_rule": (
+            "inner_validation_auc_then_auprc_ties_stage1"
+            if use_teacher_student else "best_stage2_inner_validation_auc"
+        ),
+        "stage1_checkpoint": "best_attribution_teacher.pt" if use_teacher_student else None,
+        "stage2_checkpoint": "best_stage2_model.pt" if best_stage2_path.exists() else None,
+        "selected_inner_epoch": int(selected_payload["epoch"]),
+    }
+    with open(fold_dir / "stage_selection.json", "w", encoding="utf-8") as handle:
+        json.dump(stage_selection, handle, indent=2)
+    print(f"Fold {fold}: Stage1 inner AUC={stage1_inner_auc}, AUPRC={stage1_inner_auprc}; "
+          f"Stage2 inner AUC={best_stage2_auc:.6f}, AUPRC={best_stage2_auprc:.6f}; selected {selected_stage}.")
     selected_epoch = int(selected_payload.get("epoch", 1))
     if args.training_protocol == "nested_refit":
         model.load_state_dict(initial_stage2_state)
@@ -1323,8 +1358,18 @@ def run_fold(
             fold_dir / "replacement_baseline_summary.csv", index=False, encoding="utf-8-sig"
         )
         final_train_count = len(inner_train_ds)
-        checkpoint_stage = "stage2_selected_inner_checkpoint_no_refit"
+        checkpoint_stage = f"{selected_stage}_selected_inner_checkpoint_no_refit"
         selection_policy = "fixed_train_validation_test_best_checkpoint_no_refit"
+        if use_teacher_student:
+            selection_policy = "compare_stage1_stage2_inner_validation_auc_then_auprc_ties_stage1_no_refit"
+            selection_metrics, selection_pred, selection_weights, selection_interactions = evaluate_stage2(
+                model=model, dataset=inner_val_ds, device=device, baselines=baselines,
+                replacement_strategy=args.replacement_strategy,
+                gaussian_std_scale=args.gaussian_std_scale,
+                decision_threshold=DEFAULT_DECISION_THRESHOLD, use_student_router=True,
+            )
+            save_fold_outputs(fold_dir, "inner_selection", selection_metrics, selection_pred,
+                              selection_weights, interactions=selection_interactions)
         split_rows = [
             {"slide_id": train_ds.slide_ids[int(index)], "split": "train"}
             for index in inner_train_indices
@@ -1429,7 +1474,7 @@ def run_fold(
         interactions=final_interactions, efficiency=efficiency,
     )
     save_checkpoint(
-        best_stage2_path,
+        fold_dir / "best_gme_model.pt",
         model,
         selected_epoch,
         final_metrics,
@@ -1440,6 +1485,7 @@ def run_fold(
             "selection_policy": selection_policy,
             "selected_inner_epoch": selected_epoch,
             "evaluation_weight_source": final_weight_source,
+            **stage_selection,
         },
     )
 
@@ -1464,6 +1510,11 @@ def run_fold(
         "n_test": len(val_ds),
         "n_val": len(val_ds),
         "weight_source": final_weight_source,
+        "selected_stage": selected_stage,
+        "stage1_inner_auc": stage1_inner_auc,
+        "stage1_inner_auprc": stage1_inner_auprc,
+        "stage2_inner_auc": stage_selection["stage2_inner_auc"],
+        "stage2_inner_auprc": stage_selection["stage2_inner_auprc"],
         **asdict(final_metrics),
         **efficiency,
     }

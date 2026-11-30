@@ -10,7 +10,7 @@ import torch.nn as nn
 from architecture.gme_heads import build_downstream_head
 from architecture.projection_head import MultiEncoderProjectionHead
 from modules.attribution import replace_encoder_embedding
-from modules.routing import DualConsistencyRouter, EmbeddingStudentRouter
+from modules.routing import DualConsistencyRouter, EmbeddingStudentRouter, RoutingOutput
 
 
 def class_logit_margin(logits: torch.Tensor, class_index: int) -> torch.Tensor:
@@ -50,6 +50,7 @@ class GMEModel(nn.Module):
         student_router_use_consensus: bool = True,
     ):
         super().__init__()
+        self.selected_stage = "stage2"
         self.encoder_names = sorted(input_dims.keys())
         ordered_dims = {name: int(input_dims[name]) for name in self.encoder_names}
         self.projection_heads = MultiEncoderProjectionHead(
@@ -122,6 +123,18 @@ class GMEModel(nn.Module):
     def route_with_student(self, projected: Mapping[str, torch.Tensor]):
         if self.student_router is None:
             raise RuntimeError("Student routing was requested but no student_router is configured.")
+        if self.selected_stage == "stage1":
+            # Execute the selected teacher's exact mean-fusion inference path,
+            # bypassing the student MLP (also during efficiency profiling).
+            fused = self.mean_fuse(projected)
+            scores = fused.new_zeros(len(self.encoder_names))
+            weights = torch.full_like(scores, 1.0 / len(self.encoder_names))
+            return RoutingOutput(
+                fused=fused, weights=weights, adaptive_fused=fused,
+                combined_scores=scores, normalized_attribution=weights,
+                attribution_range=scores.new_zeros(1), tau=scores.new_ones(1),
+                encoder_names=self.encoder_names,
+            )
         return self.student_router(projected)
 
     def encoder_consistency_loss(

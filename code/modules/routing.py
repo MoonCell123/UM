@@ -273,6 +273,10 @@ class EmbeddingStudentRouter(nn.Module):
             nn.Linear(int(hidden_dim), 1),
         )
         self.encoder_bias = nn.Parameter(torch.zeros(len(self.encoder_names)))
+        # Equal fusion at Stage-2 initialization; keep earlier MLP layers random
+        # so the final layer can learn non-uniform scores on the first update.
+        nn.init.zeros_(self.score_net[-1].weight)
+        nn.init.zeros_(self.score_net[-1].bias)
 
     def _slide_means(self, features_by_encoder: TensorDict) -> torch.Tensor:
         means = []
