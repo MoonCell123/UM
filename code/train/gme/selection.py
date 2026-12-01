@@ -10,11 +10,18 @@ def validation_rank(auc: float, auprc: float) -> tuple[float, float]:
     return (auc, auprc if math.isfinite(auprc) else -math.inf)
 
 
+def validation_score(auc: float, auprc: float) -> float:
+    """Arithmetic mean for cross-stage selection; undefined metrics cannot win."""
+    if not (math.isfinite(auc) and math.isfinite(auprc)):
+        return -math.inf
+    return (auc + auprc) / 2.0
+
+
 def select_stage(stage1_auc: float, stage2_auc: float, *,
-                 stage1_auprc: float = math.nan, stage2_auprc: float = math.nan) -> str:
-    """Keep Stage 1 when both validation metrics tie."""
-    if not math.isfinite(stage1_auc):
-        raise ValueError("Stage 1 must have a finite inner-validation AUC.")
-    if validation_rank(stage2_auc, stage2_auprc) > validation_rank(stage1_auc, stage1_auprc):
-        return "stage2"
-    return "stage1"
+                 stage1_auprc: float, stage2_auprc: float) -> str:
+    """Compare S=(AUC+AUPRC)/2 on inner validation; exact ties keep Stage 1."""
+    score1 = validation_score(stage1_auc, stage1_auprc)
+    score2 = validation_score(stage2_auc, stage2_auprc)
+    if not math.isfinite(score1):
+        raise ValueError("Stage 1 must have finite inner-validation AUC and AUPRC.")
+    return "stage2" if score2 > score1 else "stage1"
