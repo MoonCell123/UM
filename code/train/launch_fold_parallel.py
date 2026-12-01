@@ -29,6 +29,7 @@ if str(CODE_DIR) not in sys.path:
     sys.path.insert(0, str(CODE_DIR))
 
 from utils.output_guard import allocate_run_dir, resolve_project_path
+from utils.mean_fusion_results import summarize_mean_fusion
 
 
 DEFAULT_CONFIGS = {
@@ -186,10 +187,13 @@ def aggregate_subruns(subrun_dirs: Sequence[Path], launch_dir: Path, train_run_d
     fold_df.to_csv(launch_dir / "parallel_fold_metrics.csv", index=False, encoding="utf-8-sig", float_format="%.6f")
     summary_df = summarize_metrics(fold_df)
     summary_df.to_csv(launch_dir / "parallel_summary_metrics.csv", index=False, encoding="utf-8-sig", float_format="%.2f")
+    mean_files = [run_dir / "mean_fusion.csv" for run_dir in subrun_dirs]
+    summarize_mean_fusion(mean_files, launch_dir)
     if train_run_dir is not None:
         train_run_dir.mkdir(parents=True, exist_ok=True)
         fold_df.to_csv(train_run_dir / "fold_metrics.csv", index=False, encoding="utf-8-sig", float_format="%.6f")
         summary_df.to_csv(train_run_dir / "summary_metrics.csv", index=False, encoding="utf-8-sig", float_format="%.2f")
+        summarize_mean_fusion(mean_files, train_run_dir)
 
 
 def main() -> None:

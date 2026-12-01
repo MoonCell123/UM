@@ -61,8 +61,9 @@ from modules.attribution import EncoderBaselineAccumulator, replace_encoder_embe
 from modules.routing import DualConsistencyRouter
 from train.gme.profiling import move_features, profile_gme_efficiency
 from train.gme.config import parse_args
-from train.gme.selection import select_stage, validation_rank
+from train.gme.selection import select_stage, validation_rank, validation_score
 from utils.output_guard import allocate_run_dir, prepare_explicit_run_dir
+from utils.mean_fusion_results import summarize_mean_fusion
 
 
 DEFAULT_MANIFEST = PROJECT_ROOT / "output" / "Manifests" / "Manifests_seed35" / "fusion_manifest.csv"
@@ -415,17 +416,39 @@ def evaluate_mean_teacher(
     dataset,
     device: torch.device,
     decision_threshold: float,
+    predictions_path: Path | None = None,
 ) -> EvalResult:
     model.eval()
     labels: List[int] = []
     probabilities: List[float] = []
+    slide_ids = []
     for idx in range(len(dataset)):
-        raw_features, label, _ = dataset[idx]
+        raw_features, label, slide_id = dataset[idx]
         raw_features = move_features(raw_features, device)
         logits, _ = model.forward_mean_fusion(model.project(raw_features))
         labels.append(int(label))
         probabilities.append(float(torch.softmax(logits, dim=1)[0, 1].cpu()))
-    return compute_metrics(labels, probabilities, decision_threshold)
+        slide_ids.append(slide_id)
+    metrics = compute_metrics(labels, probabilities, decision_threshold)
+    if predictions_path is not None:
+        pd.DataFrame({
+            "slide_id": slide_ids, "label": labels, "prob_class1": probabilities,
+            "threshold": decision_threshold,
+            "pred": [int(prob >= decision_threshold) for prob in probabilities],
+        }).to_csv(predictions_path, index=False, encoding="utf-8-sig", float_format="%.6f")
+    return metrics
+
+
+def evaluate_mean_checkpoint(model, checkpoint_path, dataset, device, decision_threshold, predictions_path):
+    """Load the actual inner-selected teacher, then evaluate its explicit mean path.
+
+    This replaces the supplied model's weights. Call only after all final-model
+    artifacts and profiling have been saved; no selection uses these test scores.
+    """
+    payload = torch.load(checkpoint_path, map_location=device)
+    model.load_state_dict(payload["state_dict"], strict=True)
+    metrics = evaluate_mean_teacher(model, dataset, device, decision_threshold, predictions_path)
+    return metrics, int(payload["epoch"])
 
 
 @torch.no_grad()
@@ -1249,14 +1272,18 @@ def run_fold(
     selected_stage = "stage2"
     stage1_inner_auc = None
     stage1_inner_auprc = None
+    stage1_inner_score = None
+    stage2_score = validation_score(best_stage2_auc, best_stage2_auprc)
+    stage2_inner_score = stage2_score if math.isfinite(stage2_score) else None
     if use_teacher_student:
-        # Both best AUCs were measured on the identical inner_val_ds. Outer-test
+        # Both checkpoints' metrics were measured on the identical inner_val_ds. Outer-test
         # predictions are computed only after this decision has been finalized.
         stage1_inner_auc = float(teacher_payload["metrics"]["auc"])
         stage1_ap = float(teacher_payload["metrics"]["auprc"])
         stage1_inner_auprc = stage1_ap if math.isfinite(stage1_ap) else None
         selected_stage = select_stage(stage1_inner_auc, best_stage2_auc,
                                       stage1_auprc=stage1_ap, stage2_auprc=best_stage2_auprc)
+        stage1_inner_score = validation_score(stage1_inner_auc, stage1_ap)
     if selected_stage == "stage1":
         selected_payload = teacher_payload
     elif best_stage2_path.exists():
@@ -1270,8 +1297,11 @@ def run_fold(
         "stage1_inner_auprc": stage1_inner_auprc,
         "stage2_inner_auc": float(best_stage2_auc) if math.isfinite(best_stage2_auc) else None,
         "stage2_inner_auprc": float(best_stage2_auprc) if math.isfinite(best_stage2_auprc) else None,
+        "stage1_inner_score": stage1_inner_score,
+        "stage2_inner_score": stage2_inner_score,
+        "score_formula": "(auc + auprc) / 2",
         "selection_rule": (
-            "inner_validation_auc_then_auprc_ties_stage1"
+            "inner_validation_mean_auc_auprc_ties_stage1"
             if use_teacher_student else "best_stage2_inner_validation_auc"
         ),
         "stage1_checkpoint": "best_attribution_teacher.pt" if use_teacher_student else None,
@@ -1280,8 +1310,9 @@ def run_fold(
     }
     with open(fold_dir / "stage_selection.json", "w", encoding="utf-8") as handle:
         json.dump(stage_selection, handle, indent=2)
-    print(f"Fold {fold}: Stage1 inner AUC={stage1_inner_auc}, AUPRC={stage1_inner_auprc}; "
-          f"Stage2 inner AUC={best_stage2_auc:.6f}, AUPRC={best_stage2_auprc:.6f}; selected {selected_stage}.")
+    print(f"Fold {fold}: Stage1 inner AUC={stage1_inner_auc}, AUPRC={stage1_inner_auprc}, S={stage1_inner_score}; "
+          f"Stage2 inner AUC={best_stage2_auc:.6f}, AUPRC={best_stage2_auprc:.6f}, S={stage2_inner_score}; "
+          f"selected {selected_stage}.")
     selected_epoch = int(selected_payload.get("epoch", 1))
     if args.training_protocol == "nested_refit":
         model.load_state_dict(initial_stage2_state)
@@ -1361,7 +1392,7 @@ def run_fold(
         checkpoint_stage = f"{selected_stage}_selected_inner_checkpoint_no_refit"
         selection_policy = "fixed_train_validation_test_best_checkpoint_no_refit"
         if use_teacher_student:
-            selection_policy = "compare_stage1_stage2_inner_validation_auc_then_auprc_ties_stage1_no_refit"
+            selection_policy = "compare_stage1_stage2_inner_validation_mean_auc_auprc_ties_stage1_no_refit"
             selection_metrics, selection_pred, selection_weights, selection_interactions = evaluate_stage2(
                 model=model, dataset=inner_val_ds, device=device, baselines=baselines,
                 replacement_strategy=args.replacement_strategy,
@@ -1515,9 +1546,26 @@ def run_fold(
         "stage1_inner_auprc": stage1_inner_auprc,
         "stage2_inner_auc": stage_selection["stage2_inner_auc"],
         "stage2_inner_auprc": stage_selection["stage2_inner_auprc"],
+        "stage1_inner_score": stage1_inner_score,
+        "stage2_inner_score": stage2_inner_score,
         **asdict(final_metrics),
         **efficiency,
     }
+    if teacher_stage_required:
+        # Final-model artifacts above are complete. Reuse its allocation for
+        # the independent Stage-1 test pass, without retaining another GPU model.
+        mean_metrics, teacher_epoch = evaluate_mean_checkpoint(
+            model, teacher_best_path, val_ds, device, decision_threshold,
+            fold_dir / "mean_predictions.csv",
+        )
+        pd.DataFrame([{
+            "row_type": "fold", "fold": int(fold),
+            "auc": mean_metrics.auc, "auprc": mean_metrics.auprc, "f1": mean_metrics.f1,
+            "threshold": decision_threshold, "n_test": len(val_ds),
+            "teacher_epoch": teacher_epoch, "checkpoint": str(teacher_best_path.resolve()),
+        }]).to_csv(fold_dir / "mean_fusion.csv", index=False, encoding="utf-8-sig", float_format="%.6f")
+        print(f"Fold {fold} | Stage1 mean fusion | outer-test AUC={mean_metrics.auc:.4f} | "
+              f"AUPRC={mean_metrics.auprc:.4f} | F1={mean_metrics.f1:.4f}")
     return row
 
 
@@ -1578,6 +1626,9 @@ def main() -> None:
         fold_row = run_fold(args, int(fold), manifest, clinical_df, device, output_dir)
         fold_rows.append(fold_row)
         summarize_metrics(fold_rows, output_dir)
+        summarize_mean_fusion(
+            [output_dir / f"fold_{row['fold']}" / "mean_fusion.csv" for row in fold_rows], output_dir
+        )
 
     summarize_metrics(fold_rows, output_dir)
 
