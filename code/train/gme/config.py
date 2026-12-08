@@ -100,6 +100,8 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--split-seed", type=int, default=None,
+                        help="Seed for patient splits. Defaults to --seed for older configurations.")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--gpu-id", type=int, default=None, help="CUDA device index used when --device is 'cuda'.")
 

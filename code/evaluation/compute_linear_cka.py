@@ -10,20 +10,25 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import sys
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, Mapping, Sequence, Tuple
+from typing import Dict, Mapping, Sequence
 
-import h5py
 import numpy as np
 import pandas as pd
 import torch
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+CODE_DIR = PROJECT_ROOT / "code"
+if str(CODE_DIR) not in sys.path:
+    sys.path.insert(0, str(CODE_DIR))
+
+from data_utils.gme_dataset import aligned_patch_rows, read_h5_features
+
 DEFAULT_MANIFEST = PROJECT_ROOT / "output" / "Manifests" / "Manifests_seed35" / "fusion_manifest.csv"
 DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "output" / "Linear_CKA"
-FEATURE_KEYS = ("features", "feats")
 
 
 def parse_args() -> argparse.Namespace:
@@ -100,58 +105,6 @@ def resolve_device(spec: str) -> torch.device:
     return device
 
 
-def infer_dataset_key(h5_path: Path, configured_key: str | None) -> str:
-    with h5py.File(h5_path, "r") as handle:
-        if configured_key and configured_key in handle:
-            return configured_key
-        for key in FEATURE_KEYS:
-            if key in handle:
-                return key
-        candidates = [key for key in handle.keys() if key != "coords"]
-        if not candidates:
-            raise KeyError(f"{h5_path}: no feature dataset found; keys={list(handle.keys())}")
-        return candidates[0]
-
-
-def read_coords(h5_path: Path) -> np.ndarray:
-    with h5py.File(h5_path, "r") as handle:
-        if "coords" not in handle:
-            raise KeyError(f"{h5_path}: missing coords dataset required for patch alignment.")
-        coords = np.asarray(handle["coords"][:])
-    if coords.ndim != 2 or coords.shape[1] != 2:
-        raise ValueError(f"{h5_path}: expected coords [N, 2], got {coords.shape}")
-    return coords
-
-
-def coordinate_indices(coords_by_encoder: Mapping[str, np.ndarray]) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
-    """Return common coordinates and row indices in a shared coordinate order."""
-    names = list(coords_by_encoder)
-    first = coords_by_encoder[names[0]]
-    if all(np.array_equal(first, coords_by_encoder[name]) for name in names[1:]):
-        indices = np.arange(first.shape[0], dtype=np.int64)
-        return first, {name: indices.copy() for name in names}
-
-    maps: Dict[str, Dict[Tuple[int, int], int]] = {}
-    common = None
-    for name in names:
-        coords = coords_by_encoder[name]
-        mapping = {tuple(map(int, coord)): idx for idx, coord in enumerate(coords)}
-        if len(mapping) != len(coords):
-            raise ValueError(f"{name}: duplicate patch coordinates prevent unambiguous alignment.")
-        maps[name] = mapping
-        coord_set = set(mapping)
-        common = coord_set if common is None else common.intersection(coord_set)
-
-    if not common:
-        raise ValueError("The selected encoders have no common patch coordinates.")
-    common_coords = np.asarray(sorted(common), dtype=first.dtype)
-    indices_by_encoder = {
-        name: np.asarray([maps[name][tuple(map(int, coord))] for coord in common_coords], dtype=np.int64)
-        for name in names
-    }
-    return common_coords, indices_by_encoder
-
-
 def stable_slide_seed(seed: int, slide_id: str) -> int:
     digest = hashlib.sha256(f"{seed}:{slide_id}".encode("utf-8")).digest()
     return int.from_bytes(digest[:8], byteorder="little", signed=False)
@@ -170,22 +123,6 @@ def sample_common_rows(
         rng = np.random.default_rng(stable_slide_seed(seed, slide_id))
         selected = np.sort(rng.choice(common_count, size=max_patches, replace=False))
     return {name: indices[selected] for name, indices in indices_by_encoder.items()}
-
-
-def read_feature_rows(h5_path: Path, dataset_key: str, row_indices: np.ndarray) -> np.ndarray:
-    """Read arbitrary H5 rows and restore the requested shared-coordinate order."""
-    order = np.argsort(row_indices)
-    sorted_indices = row_indices[order]
-    if np.unique(sorted_indices).size != sorted_indices.size:
-        raise ValueError(f"{h5_path}: sampled row indices are not unique.")
-    with h5py.File(h5_path, "r") as handle:
-        dataset = handle[dataset_key]
-        if dataset.ndim != 2:
-            raise ValueError(f"{h5_path}:{dataset_key}: expected [N, D], got {dataset.shape}")
-        features_sorted = np.asarray(dataset[sorted_indices], dtype=np.float32)
-    inverse_order = np.argsort(order)
-    features = features_sorted[inverse_order]
-    return np.nan_to_num(features, nan=0.0, posinf=0.0, neginf=0.0)
 
 
 def normalized_linear_gram(features: np.ndarray, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
@@ -303,17 +240,9 @@ def main() -> None:
         try:
             slide_rows = rows[rows["slide_id"] == slide_id].set_index("feature_dir")
             paths = {name: Path(str(slide_rows.loc[name, "h5_path"])) for name in feature_dirs}
-            keys = {
-                name: infer_dataset_key(
-                    paths[name],
-                    None
-                    if pd.isna(slide_rows.loc[name, "dataset_key"])
-                    else str(slide_rows.loc[name, "dataset_key"]),
-                )
-                for name in feature_dirs
-            }
-            coords = {name: read_coords(paths[name]) for name in feature_dirs}
-            common_coords, aligned_indices = coordinate_indices(coords)
+            keys, common_coords, aligned_indices = aligned_patch_rows(
+                paths, slide_rows["dataset_key"].dropna().to_dict(), slide_id=slide_id
+            )
             sampled_indices = sample_common_rows(
                 common_count=len(common_coords),
                 indices_by_encoder=aligned_indices,
@@ -322,7 +251,7 @@ def main() -> None:
                 slide_id=slide_id,
             )
             features = {
-                name: read_feature_rows(paths[name], keys[name], sampled_indices[name])
+                name: read_h5_features(paths[name], keys[name], sampled_indices[name])
                 for name in feature_dirs
             }
             matrix = linear_cka_matrix(features, device=device, dtype=dtype)

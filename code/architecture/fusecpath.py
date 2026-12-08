@@ -105,7 +105,6 @@ class FuseCPathModel(nn.Module):
 
     def forward(self, raw_features: Mapping[str, torch.Tensor]) -> Tuple[torch.Tensor, torch.Tensor]:
         tensors = []
-        patch_count = None
         for name in self.encoder_names:
             if name not in raw_features:
                 raise KeyError(f"Missing encoder {name}; got {list(raw_features)}")
@@ -114,9 +113,11 @@ class FuseCPathModel(nn.Module):
                 raise ValueError(
                     f"{name}: expected [N, {self.input_dims[name]}], got {tuple(tensor.shape)}"
                 )
-            patch_count = tensor.shape[0] if patch_count is None else min(patch_count, tensor.shape[0])
+            if tensors and tensor.shape[0] != tensors[0].shape[0]:
+                raise ValueError(f"{name}: expected {tensors[0].shape[0]} aligned patches, got {tensor.shape[0]}")
             tensors.append(tensor)
-        x = torch.cat([tensor[:patch_count] for tensor in tensors], dim=-1)
+        x = torch.cat(tensors, dim=-1)
+        patch_count = x.shape[0]
         x = self.patch_to_emb(x)
         x = x + self.peg(x.transpose(0, 1).unsqueeze(0)).squeeze(0).transpose(0, 1)
 

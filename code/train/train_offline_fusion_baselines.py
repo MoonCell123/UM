@@ -26,7 +26,6 @@ import argparse
 import copy
 import json
 import random
-import subprocess
 import sys
 import time
 from dataclasses import asdict, dataclass
@@ -34,7 +33,6 @@ from pathlib import Path
 from typing import Dict, List, Mapping, Sequence, Tuple
 from torch.utils.data import Subset
 
-import h5py
 import numpy as np
 import pandas as pd
 import torch
@@ -62,7 +60,12 @@ from architecture.fusecpath import FuseCPathModel
 from architecture.projection_head import MultiEncoderProjectionHead, initialize_projection_weights
 from data_utils.cohort import load_experiment_data, resolve_cohort_spec
 from data_utils.fusecpath_dataset import FuseCPathSlideDataset
-from modules.beacon import infer_input_dims
+from data_utils.gme_dataset import MultiEncoderSlideDataset, infer_input_dims
+from data_utils.patient_splits import (
+    stratified_patient_split_indices, validate_outer_patient_split, patient_split_assignments,
+)
+from data_utils.patient_splits import split_seed
+from utils.build_embedding_manifest import ensure_training_manifest
 from utils.output_guard import allocate_run_dir, prepare_explicit_run_dir
 from utils.gpu_memory import measure_peak_gpu_memory
 
@@ -75,7 +78,6 @@ DEFAULT_FEATURE_DIRS = [
     "features_virchow",
     "features_hoptimus0",
 ]
-FEATURE_KEYS = ("feats", "features")
 METHODS = (
     "multi_fm_abmil",
     "mean",
@@ -181,6 +183,8 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--split-seed", type=int, default=None,
+                        help="Seed for patient splits. Defaults to --seed for older configurations.")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--gpu-id", type=int, default=None, help="CUDA device index used when --device is 'cuda'.")
 
@@ -368,207 +372,12 @@ def stable_name_offset(name: str) -> int:
     return sum((idx + 1) * ord(char) for idx, char in enumerate(name)) % 10000
 
 
-def stratified_split_indices(dataset: MultiEncoderSlideDataset, val_fraction: float, seed: int) -> Tuple[List[int], List[int]]:
-    labels = np.asarray([int(dataset.clinical.loc[sid, dataset.label_col]) for sid in dataset.slide_ids], dtype=int)
-    rng = np.random.default_rng(int(seed))
-    train_indices: List[int] = []
-    val_indices: List[int] = []
-    for label in sorted(np.unique(labels).tolist()):
-        indices = np.flatnonzero(labels == label).astype(int).tolist()
-        rng.shuffle(indices)
-        if len(indices) < 2:
-            train_indices.extend(indices)
-            continue
-        n_val = min(max(int(round(len(indices) * float(val_fraction))), 1), len(indices) - 1)
-        val_indices.extend(indices[:n_val])
-        train_indices.extend(indices[n_val:])
-    rng.shuffle(train_indices)
-    rng.shuffle(val_indices)
-    if not train_indices or not val_indices:
-        raise ValueError(f"Could not create inner split: train={len(train_indices)}, val={len(val_indices)}")
-    return train_indices, val_indices
+def stratified_split_indices(dataset, val_fraction: float, seed: int) -> Tuple[List[int], List[int]]:
+    return stratified_patient_split_indices(dataset, val_fraction, seed)
 
 
 def ensure_manifest(args: argparse.Namespace) -> Path:
-    manifest_path = project_path(args.manifest)
-    if manifest_path.exists() and not args.build_manifest:
-        requested = {str(item) for item in args.feature_dirs}
-        existing = set(pd.read_csv(manifest_path, usecols=["feature_dir"])["feature_dir"].astype(str).unique())
-        metadata_path = project_path(args.manifest_dir) / "middle_fusion_manifest_config.json"
-        metadata = {}
-        if metadata_path.exists():
-            with open(metadata_path, "r", encoding="utf-8") as handle:
-                metadata = json.load(handle)
-        manifest_is_stratified = (
-            metadata.get("splitter") == "StratifiedGroupKFold"
-            and metadata.get("label_col") == str(args.label_col)
-            and metadata.get("cohort") == str(args.cohort)
-            and int(metadata.get("seed", -1)) == int(args.seed)
-        )
-        if existing == requested and manifest_is_stratified:
-            return manifest_path
-        print(
-            "\nExisting manifest is missing the requested feature/split metadata; rebuilding manifest.\n"
-            f"Existing: {sorted(existing)}\n"
-            f"Requested: {sorted(requested)}\n"
-            f"Metadata: {metadata}"
-        )
-
-    output_dir = project_path(args.manifest_dir)
-    feat_base = project_path(args.feat_base)
-    clinical_path = project_path(args.clinical_path)
-    command = [
-        sys.executable,
-        str(CODE_DIR / "utils" / "build_embedding_manifest.py"),
-        "--feat-base",
-        str(feat_base),
-        "--output-dir",
-        str(output_dir),
-        "--feature-dirs",
-        *[str(item) for item in args.feature_dirs],
-        "--cv-folds",
-        str(args.cv_folds),
-        "--seed",
-        str(args.seed),
-        "--clinical-path",
-        str(clinical_path),
-        "--experiment-name",
-        str(args.experiment_name),
-    ]
-    print("\nBuilding manifest:")
-    print("$ " + " ".join(command))
-    subprocess.run(command, cwd=PROJECT_ROOT, check=True)
-
-    built_manifest = output_dir / "fusion_manifest.csv"
-    if not built_manifest.exists():
-        raise FileNotFoundError(f"Manifest builder finished but did not create {built_manifest}")
-    return built_manifest
-
-
-def get_dataset_key(h5_path: Path) -> str:
-    with h5py.File(h5_path, "r") as f:
-        for key in FEATURE_KEYS:
-            if key in f:
-                return key
-        candidates = [key for key in f.keys() if key != "coords"]
-        if not candidates:
-            raise KeyError(f"{h5_path}: no feature dataset found. Keys: {list(f.keys())}")
-        return candidates[0]
-
-
-def get_h5_feature_shape(h5_path: Path, dataset_key: str | None = None) -> Tuple[int, int]:
-    key = dataset_key or get_dataset_key(h5_path)
-    with h5py.File(h5_path, "r") as f:
-        shape = tuple(f[key].shape)
-    if len(shape) == 1:
-        return 1, int(shape[0])
-    if len(shape) != 2:
-        raise ValueError(f"{h5_path}: expected a 2D feature dataset, got {shape}")
-    return int(shape[0]), int(shape[1])
-
-
-def read_h5_features(
-    h5_path: Path,
-    dataset_key: str | None = None,
-    row_indices: np.ndarray | None = None,
-) -> np.ndarray:
-    key = dataset_key or get_dataset_key(h5_path)
-    with h5py.File(h5_path, "r") as f:
-        dataset = f[key]
-        if row_indices is None:
-            features = np.asarray(dataset[:], dtype=np.float32)
-        else:
-            indices = np.asarray(row_indices, dtype=np.int64)
-            if indices.ndim != 1:
-                raise ValueError(f"row_indices must be one-dimensional, got {indices.shape}")
-            features = np.asarray(dataset[indices], dtype=np.float32)
-    if features.ndim == 1:
-        features = features.reshape(1, -1)
-    if features.ndim != 2:
-        raise ValueError(f"{h5_path}: expected [N, D], got {features.shape}")
-    return np.nan_to_num(features, nan=0.0, posinf=0.0, neginf=0.0)
-
-
-def subset_patch_indices(n_patches: int, max_patches: int, training: bool) -> np.ndarray | None:
-    if max_patches <= 0 or n_patches <= max_patches:
-        return None
-    if training:
-        return np.sort(np.random.choice(n_patches, size=max_patches, replace=False))
-    return np.arange(max_patches)
-
-
-class MultiEncoderSlideDataset:
-    """Slide-level dataset returning raw features for each encoder."""
-
-    def __init__(
-        self,
-        manifest: pd.DataFrame,
-        fold: int,
-        split: str,
-        clinical_df: pd.DataFrame,
-        label_col: str = "d3m3",
-        encoder_names: Sequence[str] | None = None,
-        max_patches: int = 0,
-        training: bool = True,
-    ):
-        rows = manifest[(manifest["fold"].astype(int) == int(fold)) & (manifest["split"].astype(str) == split)].copy()
-        if rows.empty:
-            raise ValueError(f"No manifest rows found for fold={fold}, split={split}.")
-
-        available = sorted(rows["feature_dir"].astype(str).unique().tolist())
-        self.encoder_names = sorted(encoder_names) if encoder_names is not None else available
-        missing = sorted(set(self.encoder_names) - set(available))
-        if missing:
-            raise ValueError(f"Fold {fold}, split={split}: requested encoders not in manifest: {missing}")
-
-        rows = rows[rows["feature_dir"].astype(str).isin(self.encoder_names)].copy()
-        self.label_col = label_col
-        self.max_patches = int(max_patches)
-        self.training = bool(training)
-        self.clinical = clinical_df.set_index("slide_id")
-        self.slide_rows: Dict[str, pd.DataFrame] = {}
-
-        for slide_id, group in rows.groupby("slide_id"):
-            sid = str(slide_id)
-            if sid not in self.clinical.index:
-                continue
-            if pd.isna(self.clinical.loc[sid, label_col]):
-                continue
-            present = set(group["feature_dir"].astype(str))
-            if set(self.encoder_names).issubset(present):
-                self.slide_rows[sid] = group.copy()
-
-        self.slide_ids = sorted(self.slide_rows.keys())
-        if not self.slide_ids:
-            raise RuntimeError(f"Fold {fold}, split={split}: no usable slides after filtering.")
-
-    def __len__(self) -> int:
-        return len(self.slide_ids)
-
-    def __getitem__(self, idx: int) -> Tuple[Dict[str, torch.Tensor], int, str]:
-        slide_id = self.slide_ids[int(idx)]
-        rows = self.slide_rows[slide_id]
-        feature_specs: Dict[str, Tuple[Path, str | None, int]] = {}
-        for _, row in rows.iterrows():
-            encoder = str(row["feature_dir"])
-            h5_path = Path(row["h5_path"])
-            dataset_key = str(row["dataset_key"]) if pd.notna(row.get("dataset_key", None)) else None
-            n_patches, _ = get_h5_feature_shape(h5_path, dataset_key)
-            feature_specs[encoder] = (h5_path, dataset_key, n_patches)
-
-        min_patches = min(spec[2] for spec in feature_specs.values())
-        patch_idx = subset_patch_indices(min_patches, self.max_patches, self.training)
-        tensor_features = {}
-        for encoder in self.encoder_names:
-            h5_path, dataset_key, n_patches = feature_specs[encoder]
-            row_indices = patch_idx
-            if row_indices is None and n_patches > min_patches:
-                row_indices = np.arange(min_patches, dtype=np.int64)
-            arr = read_h5_features(h5_path, dataset_key, row_indices=row_indices)
-            tensor_features[encoder] = torch.from_numpy(arr.astype(np.float32))
-
-        label = int(self.clinical.loc[slide_id, self.label_col])
-        return tensor_features, label, slide_id
+    return ensure_training_manifest(args, project_path)
 
 
 class SingleEncoderABMIL(nn.Module):
@@ -1288,6 +1097,7 @@ def train_fold(
     device: torch.device,
     output_dir: Path,
 ) -> Mapping[str, object]:
+    validate_outer_patient_split(manifest, clinical_df, fold)
     encoder_names = list(input_dims.keys())
     dataset_cls = FuseCPathSlideDataset if method == "fusecpath" else MultiEncoderSlideDataset
     dataset_options = (
@@ -1361,8 +1171,15 @@ def train_fold(
     best_metrics: EvalResult | None = None
     no_improve = 0
     inner_train_indices, inner_val_indices = stratified_split_indices(
-        train_ds, val_fraction=args.inner_val_fraction, seed=args.seed + fold
+        train_ds, val_fraction=args.inner_val_fraction, seed=split_seed(args) + fold
     )
+    patient_assignments = patient_split_assignments(clinical_df, {
+        "train": [train_ds.slide_ids[i] for i in inner_train_indices],
+        "validation": [train_ds.slide_ids[i] for i in inner_val_indices],
+        "test": val_ds.slide_ids,
+    })
+    fold_dir.mkdir(parents=True, exist_ok=True)
+    patient_assignments.to_csv(fold_dir / "patient_split_assignments.csv", index=False, encoding="utf-8-sig")
     inner_train_ds = Subset(train_ds, inner_train_indices)
     inner_val_ds = Subset(train_eval_ds, inner_val_indices)
 
@@ -1434,19 +1251,7 @@ def train_fold(
         final_train_count = len(inner_train_ds)
         checkpoint_stage = "selected_inner_checkpoint_no_refit"
         selection_policy = "fixed_train_validation_test_best_checkpoint_no_refit"
-        split_rows = [
-            {"slide_id": train_ds.slide_ids[int(index)], "split": "train"}
-            for index in inner_train_indices
-        ]
-        split_rows.extend(
-            {"slide_id": train_ds.slide_ids[int(index)], "split": "validation"}
-            for index in inner_val_indices
-        )
-        split_rows.extend(
-            {"slide_id": slide_id, "split": "test"}
-            for slide_id in val_ds.slide_ids
-        )
-        pd.DataFrame(split_rows).to_csv(
+        patient_assignments.to_csv(
             fold_dir / "fixed_split_assignments.csv",
             index=False,
             encoding="utf-8-sig",
@@ -1598,7 +1403,7 @@ def main() -> None:
 
     manifest_path = ensure_manifest(args)
     args.manifest = manifest_path
-    manifest = pd.read_csv(manifest_path)
+    manifest = pd.read_csv(manifest_path, dtype={"slide_id": str, "patient_id": str})
     clinical_df, _, _, cohort = load_experiment_data(args.experiment_name, args.clinical_path)
     if cohort.label_col != args.label_col:
         raise RuntimeError("Resolved cohort label does not match the training configuration.")
