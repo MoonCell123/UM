@@ -24,6 +24,7 @@ if str(CODE_DIR) not in sys.path:
     sys.path.insert(0, str(CODE_DIR))
 
 from data_utils.cohort import load_experiment_data
+from data_utils.patient_splits import clinical_patient_table, validate_outer_patient_split
 
 
 DEFAULT_FEAT_BASE = Path(r"L:\20x_256px_0px_overlap")
@@ -135,7 +136,8 @@ def main() -> None:
     labels_df, cohort = load_labels(args.clinical_path, args.experiment_name)
     label_col = cohort.label_col
     labels_df["slide_id"] = labels_df["slide_id"].astype(str)
-    labels_df = labels_df.dropna(subset=[label_col]).drop_duplicates("slide_id")
+    labels_df = labels_df.dropna(subset=[label_col])
+    labels_df = clinical_patient_table(labels_df, common_slide_ids, label_col)
     label_map = labels_df.set_index("slide_id")[label_col].astype(int).to_dict()
     patient_map = labels_df.set_index("slide_id")["patient_id"].astype(str).to_dict()
     missing_labels = sorted(set(common_slide_ids) - set(label_map))
@@ -146,6 +148,8 @@ def main() -> None:
     slide_array = np.asarray(common_slide_ids)
     slide_labels = np.asarray([label_map[str(slide_id)] for slide_id in slide_array], dtype=int)
     patient_groups = np.asarray([patient_map[str(slide_id)] for slide_id in slide_array])
+    if len(set(patient_groups)) < args.cv_folds:
+        raise ValueError(f"Need at least {args.cv_folds} patients for outer CV, got {len(set(patient_groups))}.")
     splitter = StratifiedGroupKFold(n_splits=args.cv_folds, shuffle=True, random_state=args.seed)
     all_rows = []
 
@@ -175,8 +179,10 @@ def main() -> None:
         fold_rows.extend(build_manifest_rows(args.feat_base, args.feature_dirs, fold, "train", train_ids))
         fold_rows.extend(build_manifest_rows(args.feat_base, args.feature_dirs, fold, "val", val_ids))
         fold_df = pd.DataFrame(fold_rows)
+        fold_df["patient_id"] = fold_df["slide_id"].map(patient_map)
+        validate_outer_patient_split(fold_df, labels_df, fold)
         fold_df.to_csv(args.output_dir / f"fold_{fold}_manifest.csv", index=False, encoding="utf-8-sig")
-        all_rows.extend(fold_rows)
+        all_rows.extend(fold_df.to_dict("records"))
 
     manifest_df = pd.DataFrame(all_rows)
     manifest_path = args.output_dir / "fusion_manifest.csv"
@@ -191,6 +197,7 @@ def main() -> None:
         "label_col": label_col,
         "splitter": "StratifiedGroupKFold",
         "patient_id_policy": cohort.patient_id_policy,
+        "split_unit": "patient",
         "slide_source": "intersection of .h5 names in selected features_* directories",
         "projection_policy": "trainable ProjectionHead is used inside the model and optimized by classification loss",
         "common_slide_count": len(common_slide_ids),

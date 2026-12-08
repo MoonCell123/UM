@@ -63,6 +63,9 @@ from architecture.projection_head import MultiEncoderProjectionHead, initialize_
 from data_utils.cohort import load_experiment_data, resolve_cohort_spec
 from data_utils.fusecpath_dataset import FuseCPathSlideDataset
 from modules.beacon import infer_input_dims
+from data_utils.patient_splits import (
+    stratified_patient_split_indices, validate_outer_patient_split, patient_split_assignments,
+)
 from utils.output_guard import allocate_run_dir, prepare_explicit_run_dir
 from utils.gpu_memory import measure_peak_gpu_memory
 
@@ -368,25 +371,8 @@ def stable_name_offset(name: str) -> int:
     return sum((idx + 1) * ord(char) for idx, char in enumerate(name)) % 10000
 
 
-def stratified_split_indices(dataset: MultiEncoderSlideDataset, val_fraction: float, seed: int) -> Tuple[List[int], List[int]]:
-    labels = np.asarray([int(dataset.clinical.loc[sid, dataset.label_col]) for sid in dataset.slide_ids], dtype=int)
-    rng = np.random.default_rng(int(seed))
-    train_indices: List[int] = []
-    val_indices: List[int] = []
-    for label in sorted(np.unique(labels).tolist()):
-        indices = np.flatnonzero(labels == label).astype(int).tolist()
-        rng.shuffle(indices)
-        if len(indices) < 2:
-            train_indices.extend(indices)
-            continue
-        n_val = min(max(int(round(len(indices) * float(val_fraction))), 1), len(indices) - 1)
-        val_indices.extend(indices[:n_val])
-        train_indices.extend(indices[n_val:])
-    rng.shuffle(train_indices)
-    rng.shuffle(val_indices)
-    if not train_indices or not val_indices:
-        raise ValueError(f"Could not create inner split: train={len(train_indices)}, val={len(val_indices)}")
-    return train_indices, val_indices
+def stratified_split_indices(dataset, val_fraction: float, seed: int) -> Tuple[List[int], List[int]]:
+    return stratified_patient_split_indices(dataset, val_fraction, seed)
 
 
 def ensure_manifest(args: argparse.Namespace) -> Path:
@@ -1288,6 +1274,7 @@ def train_fold(
     device: torch.device,
     output_dir: Path,
 ) -> Mapping[str, object]:
+    validate_outer_patient_split(manifest, clinical_df, fold)
     encoder_names = list(input_dims.keys())
     dataset_cls = FuseCPathSlideDataset if method == "fusecpath" else MultiEncoderSlideDataset
     dataset_options = (
@@ -1363,6 +1350,13 @@ def train_fold(
     inner_train_indices, inner_val_indices = stratified_split_indices(
         train_ds, val_fraction=args.inner_val_fraction, seed=args.seed + fold
     )
+    patient_assignments = patient_split_assignments(clinical_df, {
+        "train": [train_ds.slide_ids[i] for i in inner_train_indices],
+        "validation": [train_ds.slide_ids[i] for i in inner_val_indices],
+        "test": val_ds.slide_ids,
+    })
+    fold_dir.mkdir(parents=True, exist_ok=True)
+    patient_assignments.to_csv(fold_dir / "patient_split_assignments.csv", index=False, encoding="utf-8-sig")
     inner_train_ds = Subset(train_ds, inner_train_indices)
     inner_val_ds = Subset(train_eval_ds, inner_val_indices)
 
@@ -1434,19 +1428,7 @@ def train_fold(
         final_train_count = len(inner_train_ds)
         checkpoint_stage = "selected_inner_checkpoint_no_refit"
         selection_policy = "fixed_train_validation_test_best_checkpoint_no_refit"
-        split_rows = [
-            {"slide_id": train_ds.slide_ids[int(index)], "split": "train"}
-            for index in inner_train_indices
-        ]
-        split_rows.extend(
-            {"slide_id": train_ds.slide_ids[int(index)], "split": "validation"}
-            for index in inner_val_indices
-        )
-        split_rows.extend(
-            {"slide_id": slide_id, "split": "test"}
-            for slide_id in val_ds.slide_ids
-        )
-        pd.DataFrame(split_rows).to_csv(
+        patient_assignments.to_csv(
             fold_dir / "fixed_split_assignments.csv",
             index=False,
             encoding="utf-8-sig",

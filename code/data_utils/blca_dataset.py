@@ -59,7 +59,9 @@ def load_blca_data(
     valid[LABEL_COL] = valid[LABEL_COL].astype(int)
 
     if "case_id" in valid.columns:
-        valid["patient_id"] = valid["case_id"].astype(str)
+        valid["patient_id"] = valid["case_id"]
+    elif "patient_id" in valid.columns:
+        pass
     else:
         valid["patient_id"] = valid["slide_id"].map(_patient_id_from_tcga_slide)
 
@@ -70,6 +72,12 @@ def load_blca_data(
             "BLCA task table assigns conflicting labels to slides, e.g. "
             f"{conflicting.index[:5].tolist()}"
         )
+    patient_ids = valid["patient_id"].astype("string").str.strip()
+    if (patient_ids.isna() | patient_ids.str.lower().isin(["", "nan", "none", "null", "<na>"])).any():
+        raise ValueError("BLCA clinical table contains missing patient/case IDs.")
+    valid["patient_id"] = patient_ids.astype(str)
+    if (valid.groupby("slide_id")["patient_id"].nunique() > 1).any():
+        raise ValueError("BLCA clinical table assigns multiple patients to the same slide.")
     valid = valid.drop_duplicates("slide_id", keep="first")
     if valid.empty:
         raise ValueError(f"No valid binary TP53 labels found in {clinical_path}.")

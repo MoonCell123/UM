@@ -23,12 +23,12 @@ class CohortSpec:
 UVM_SPEC = CohortSpec(
     name="UVM",
     label_col="d3m3",
-    patient_id_policy="TCGA first three fields; otherwise remove final sample field",
+    patient_id_policy="clinical patient_id when provided; otherwise TCGA first three fields or remove final sample field",
 )
 BLCA_SPEC = CohortSpec(
     name="BLCA",
     label_col=BLCA_LABEL_COL,
-    patient_id_policy="case_id from the BLCA task table",
+    patient_id_policy="BLCA case_id, else clinical patient_id, else TCGA patient prefix",
 )
 
 
@@ -63,12 +63,16 @@ def load_experiment_data(
             str(clinical_path), label_col=spec.label_col, cohort_name=spec.name
         )
         clinical_df = clinical_df.copy()
-        clinical_df["patient_id"] = clinical_df["slide_id"].map(patient_id_from_slide_id)
+        if "patient_id" not in clinical_df.columns:
+            clinical_df["patient_id"] = clinical_df["slide_id"].map(patient_id_from_slide_id)
     else:
         clinical_df, slide_ids, labels = load_blca_data(
             clinical_path, label_col=spec.label_col, cohort_name=spec.name
         )
 
     clinical_df["slide_id"] = clinical_df["slide_id"].astype(str)
-    clinical_df["patient_id"] = clinical_df["patient_id"].astype(str)
+    patient_ids = clinical_df["patient_id"].astype("string").str.strip()
+    if (patient_ids.isna() | patient_ids.str.lower().isin(["", "nan", "none", "null", "<na>"])).any():
+        raise ValueError("Clinical table contains missing patient IDs.")
+    clinical_df["patient_id"] = patient_ids.astype(str)
     return clinical_df, slide_ids, labels, spec
