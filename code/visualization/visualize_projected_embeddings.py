@@ -9,9 +9,8 @@ import re
 import sys
 from collections import defaultdict
 from pathlib import Path
-from typing import Dict, Iterable, List, Mapping, Sequence
+from typing import Dict, List, Mapping, Sequence
 
-import h5py
 import numpy as np
 import torch
 
@@ -27,10 +26,10 @@ for path in (PROJECT_ROOT, CODE_DIR, CODE_DIR / "architecture"):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
+from data_utils.gme_dataset import aligned_patch_rows, read_h5_features
 from projection_head import MultiEncoderProjectionHead
 
 
-FEATURE_KEYS = ("feats", "features")
 ENCODER_LABELS = {
     "features_hoptimus0": "Hoptimus0",
     "features_hoptimus1": "Hoptimus1",
@@ -140,31 +139,6 @@ def infer_input_dims(slide_rows: Mapping[str, Mapping[str, Mapping[str, str]]]) 
     return {name: next(iter(values)) for name, values in dims.items()}
 
 
-def get_dataset_key(h5_path: Path, preferred: str | None) -> str:
-    with h5py.File(h5_path, "r") as f:
-        if preferred and preferred in f:
-            return preferred
-        for key in FEATURE_KEYS:
-            if key in f:
-                return key
-        candidates = [key for key in f.keys() if key != "coords"]
-        if not candidates:
-            raise KeyError(f"{h5_path}: no feature dataset found. Keys: {list(f.keys())}")
-        return candidates[0]
-
-
-def read_h5_features(row: Mapping[str, str]) -> np.ndarray:
-    h5_path = Path(row["h5_path"])
-    key = get_dataset_key(h5_path, row.get("dataset_key"))
-    with h5py.File(h5_path, "r") as f:
-        arr = np.asarray(f[key][:], dtype=np.float32)
-    if arr.ndim == 1:
-        arr = arr.reshape(1, -1)
-    if arr.ndim != 2:
-        raise ValueError(f"{h5_path}: expected feature shape [N, D], got {arr.shape}")
-    return np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
-
-
 def strip_state_dict_prefix(state_dict: Mapping[str, torch.Tensor], prefix: str) -> Dict[str, torch.Tensor]:
     return {key[len(prefix):]: value for key, value in state_dict.items() if key.startswith(prefix)}
 
@@ -221,7 +195,7 @@ def collect_projected_points(
 ) -> List[Dict[str, object]]:
     rng = np.random.default_rng(seed)
     points: List[Dict[str, object]] = []
-    per_encoder_counts = {name: 0 for name in encoder_names}
+    remaining = max_points_per_encoder
 
     for slide_id in sorted(slide_rows):
         enc_rows = slide_rows[slide_id]
@@ -230,15 +204,19 @@ def collect_projected_points(
             print(f"[Warning] skip {slide_id}: missing encoders {missing}")
             continue
 
-        raw_np = {name: read_h5_features(enc_rows[name]) for name in encoder_names}
-        min_patches = min(arr.shape[0] for arr in raw_np.values())
-        if min_patches <= 0:
-            continue
-        patch_count = min_patches if max_patches_per_slide <= 0 else min(min_patches, max_patches_per_slide)
-        patch_idx = np.sort(rng.choice(min_patches, size=patch_count, replace=False))
-
+        paths = {name: Path(enc_rows[name]["h5_path"]) for name in encoder_names}
+        preferred = {name: enc_rows[name].get("dataset_key") or None for name in encoder_names}
+        keys, common_xy, indices = aligned_patch_rows(paths, preferred, slide_id=slide_id)
+        available = len(indices[encoder_names[0]])
+        patch_count = min(available, remaining)
+        if max_patches_per_slide > 0:
+            patch_count = min(patch_count, max_patches_per_slide)
+        if patch_count <= 0:
+            break
+        patch_idx = np.sort(rng.choice(available, size=patch_count, replace=False))
+        selected_xy = common_xy[patch_idx] if common_xy is not None else [(None, None)] * patch_count
         raw_tensors = {
-            name: torch.from_numpy(raw_np[name][patch_idx]).float().to(device)
+            name: torch.from_numpy(read_h5_features(paths[name], keys[name], indices[name][patch_idx])).to(device)
             for name in encoder_names
         }
         with torch.no_grad():
@@ -246,23 +224,19 @@ def collect_projected_points(
 
         label = labels.get(slide_id)
         for encoder in encoder_names:
-            remaining = max_points_per_encoder - per_encoder_counts[encoder]
-            if remaining <= 0:
-                continue
             values = projected[encoder].detach().cpu().numpy().astype(np.float32)
-            if values.shape[0] > remaining:
-                keep = np.sort(rng.choice(values.shape[0], size=remaining, replace=False))
-                values = values[keep]
-            per_encoder_counts[encoder] += int(values.shape[0])
-            for vector in values:
+            for vector, patch_xy in zip(values, selected_xy):
                 points.append({
                     "encoder": encoder,
                     "slide_id": slide_id,
                     "label": label,
+                    "patch_x": patch_xy[0],
+                    "patch_y": patch_xy[1],
                     "vector": vector,
                 })
 
-        if all(count >= max_points_per_encoder for count in per_encoder_counts.values()):
+        remaining -= patch_count
+        if remaining == 0:
             break
 
     if not points:
@@ -288,7 +262,7 @@ def save_coordinates(
     output_path: Path,
 ) -> None:
     with open(output_path, "w", encoding="utf-8-sig", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=["encoder", "slide_id", "label", "x", "y", "is_beacon"])
+        writer = csv.DictWriter(f, fieldnames=["encoder", "slide_id", "label", "x", "y", "is_beacon", "patch_x", "patch_y"])
         writer.writeheader()
         for row in rows:
             xy = row["xy"]
@@ -299,6 +273,8 @@ def save_coordinates(
                 "x": f"{float(xy[0]):.8f}",
                 "y": f"{float(xy[1]):.8f}",
                 "is_beacon": 0,
+                "patch_x": row["patch_x"],
+                "patch_y": row["patch_y"],
             })
         writer.writerow({
             "encoder": "Beacon",

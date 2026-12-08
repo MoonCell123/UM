@@ -68,6 +68,46 @@ def validate_outer_patient_split(manifest: pd.DataFrame, clinical: pd.DataFrame,
                          "Correct clinical IDs or rebuild the manifest with --build-manifest.") from exc
 
 
+def validate_cv_manifest(manifest, clinical, label_col, slide_ids, encoder_names, cv_folds):
+    """Check the complete patient-disjoint CV partition before any fold is used."""
+    required = {"fold", "split", "slide_id", "feature_dir", "h5_path", "feature_dim"}
+    if not required.issubset(manifest):
+        raise ValueError(f"Incomplete manifest schema: missing {sorted(required - set(manifest))}")
+    folds = set(range(1, cv_folds + 1))
+    if set(manifest["fold"].unique()) != folds:
+        raise ValueError(f"Manifest must contain folds {sorted(folds)}")
+    if set(manifest["feature_dir"]) != set(encoder_names):
+        raise ValueError("Manifest encoder set differs from requested encoders.")
+    truth = clinical_patient_table(clinical, slide_ids, label_col).set_index("slide_id")
+    if set(truth[label_col].unique()) != {0, 1}:
+        raise ValueError("Binary CV requires both label classes.")
+    already_tested = set()
+    for fold, rows in manifest.groupby("fold"):
+        if set(rows.slide_id) != set(slide_ids):
+            raise ValueError(f"Fold {fold}: slide inventory differs from eligible feature/clinical intersection")
+        if rows.duplicated(["slide_id", "feature_dir"]).any() or not (
+            rows.groupby("slide_id").size() == len(encoder_names)
+        ).all():
+            raise ValueError(f"Fold {fold}: expected one row per slide and requested encoder")
+        if "patient_id" in rows and not rows.patient_id.astype(str).eq(rows.slide_id.map(truth.patient_id)).all():
+            raise ValueError(f"Fold {fold}: manifest patient IDs disagree with clinical table.")
+        validate_outer_patient_split(rows, clinical, fold)
+        for split, split_rows in rows.groupby("split"):
+            if set(split_rows.slide_id.map(truth[label_col])) != {0, 1}:
+                raise ValueError(f"Fold {fold} {split} lacks both label classes required for evaluation")
+        held_out = set(rows.loc[rows.split == "val", "slide_id"])
+        if already_tested & held_out:
+            raise ValueError(f"Fold {fold}: repeated outer-test slide across folds")
+        already_tested.update(held_out)
+    if already_tested != set(slide_ids):
+        raise ValueError("Each eligible slide must appear exactly once in outer test.")
+
+
+def split_seed(args):
+    configured = getattr(args, "split_seed", None)
+    return int(args.seed if configured is None else configured)
+
+
 def stratified_patient_split_indices(dataset, val_fraction: float, seed: int):
     """Split patients by class, then expand to dataset indices (never split a patient).
 
@@ -79,6 +119,8 @@ def stratified_patient_split_indices(dataset, val_fraction: float, seed: int):
         raise ValueError("val_fraction must be between 0 and 1.")
     table = clinical_patient_table(dataset.clinical.reset_index(), dataset.slide_ids, dataset.label_col)
     patients = table.drop_duplicates("patient_id").sort_values("patient_id")
+    if set(patients[dataset.label_col]) != {0, 1}:
+        raise ValueError("Inner patient split requires both binary labels for AUC.")
     rng = np.random.default_rng(int(seed))
     val_patients = set()
     for label, group in patients.groupby(dataset.label_col, sort=True):

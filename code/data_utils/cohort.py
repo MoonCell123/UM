@@ -8,6 +8,7 @@ from typing import Tuple
 
 import pandas as pd
 
+from data_utils.patient_splits import clinical_patient_table
 from data_utils.blca_dataset import LABEL_COL as BLCA_LABEL_COL
 from data_utils.blca_dataset import load_blca_data
 from data_utils.cls_dataset import load_uvm_data
@@ -75,4 +76,8 @@ def load_experiment_data(
     if (patient_ids.isna() | patient_ids.str.lower().isin(["", "nan", "none", "null", "<na>"])).any():
         raise ValueError("Clinical table contains missing patient IDs.")
     clinical_df["patient_id"] = patient_ids.astype(str)
-    return clinical_df, slide_ids, labels, spec
+    # Keep exactly one clinical row per slide; .loc[slide_id] is scalar in both trainers.
+    unique_ids = clinical_df.slide_id.drop_duplicates().tolist()
+    clinical_patient_table(clinical_df, unique_ids, spec.label_col)
+    clinical_df = clinical_df.drop_duplicates("slide_id").copy()
+    return clinical_df, unique_ids, clinical_df[spec.label_col].astype(int).tolist(), spec

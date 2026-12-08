@@ -22,7 +22,6 @@ import copy
 import json
 import math
 import random
-import subprocess
 import sys
 import time
 from dataclasses import asdict, dataclass
@@ -65,6 +64,8 @@ from train.gme.selection import select_stage, validation_rank, validation_score
 from data_utils.patient_splits import (
     stratified_patient_split_indices, validate_outer_patient_split, patient_split_assignments,
 )
+from data_utils.patient_splits import split_seed
+from utils.build_embedding_manifest import ensure_training_manifest
 from utils.output_guard import allocate_run_dir, prepare_explicit_run_dir
 from utils.mean_fusion_results import summarize_mean_fusion
 
@@ -134,60 +135,7 @@ def resolve_device(args: argparse.Namespace) -> torch.device:
 
 
 def ensure_manifest(args: argparse.Namespace) -> Path:
-    """Build the middle-fusion manifest when requested, missing, or stale."""
-    manifest_path = project_path(args.manifest)
-    if manifest_path.exists() and not args.build_manifest:
-        requested = {str(item) for item in args.feature_dirs}
-        existing = set(pd.read_csv(manifest_path, usecols=["feature_dir"])["feature_dir"].astype(str).unique())
-        metadata_path = project_path(args.manifest_dir) / "middle_fusion_manifest_config.json"
-        metadata = {}
-        if metadata_path.exists():
-            with open(metadata_path, "r", encoding="utf-8") as handle:
-                metadata = json.load(handle)
-        manifest_is_stratified = (
-            metadata.get("splitter") == "StratifiedGroupKFold"
-            and metadata.get("label_col") == str(args.label_col)
-            and metadata.get("cohort") == str(args.cohort)
-            and int(metadata.get("seed", -1)) == int(args.seed)
-        )
-        if existing == requested and manifest_is_stratified:
-            return manifest_path
-        print(
-            "\nExisting manifest is missing the requested feature/split metadata; rebuilding manifest.\n"
-            f"Existing: {sorted(existing)}\n"
-            f"Requested: {sorted(requested)}\n"
-            f"Metadata: {metadata}"
-        )
-
-    output_dir = project_path(args.manifest_dir)
-    feat_base = project_path(args.feat_base)
-    clinical_path = project_path(args.clinical_path)
-    command = [
-        sys.executable,
-        str(CODE_DIR / "utils" / "build_embedding_manifest.py"),
-        "--feat-base",
-        str(feat_base),
-        "--output-dir",
-        str(output_dir),
-        "--feature-dirs",
-        *[str(item) for item in args.feature_dirs],
-        "--cv-folds",
-        str(args.cv_folds),
-        "--seed",
-        str(args.seed),
-        "--clinical-path",
-        str(clinical_path),
-        "--experiment-name",
-        str(args.experiment_name),
-    ]
-    print("\nBuilding middle-fusion manifest:")
-    print("$ " + " ".join(command))
-    subprocess.run(command, cwd=PROJECT_ROOT, check=True)
-
-    built_manifest = output_dir / "fusion_manifest.csv"
-    if not built_manifest.exists():
-        raise FileNotFoundError(f"Manifest builder finished but did not create {built_manifest}")
-    return built_manifest
+    return ensure_training_manifest(args, project_path)
 
 
 def set_projection_trainable(model: GMEModel, trainable: bool) -> None:
@@ -928,7 +876,7 @@ def run_fold(
         training=False,
     )
     inner_train_indices, inner_val_indices = stratified_split_indices(
-        train_ds, val_fraction=args.inner_val_fraction, seed=args.seed + fold
+        train_ds, val_fraction=args.inner_val_fraction, seed=split_seed(args) + fold
     )
     patient_assignments = patient_split_assignments(clinical_df, {
         "train": [train_ds.slide_ids[i] for i in inner_train_indices],
@@ -1557,7 +1505,7 @@ def main() -> None:
 
     manifest_path = ensure_manifest(args)
     args.manifest = manifest_path
-    manifest = pd.read_csv(manifest_path)
+    manifest = pd.read_csv(manifest_path, dtype={"slide_id": str, "patient_id": str})
     clinical_df, _, _, cohort = load_experiment_data(args.experiment_name, args.clinical_path)
     if cohort.label_col != args.label_col:
         raise RuntimeError("Resolved cohort label does not match the training configuration.")

@@ -39,19 +39,15 @@ from scipy.stats import rankdata, spearmanr
 try:
     # Supports execution as ``python code/evaluation/Spearman.py``.
     from compute_linear_cka import (
-        coordinate_indices,
-        infer_dataset_key,
-        read_coords,
-        read_feature_rows,
+        aligned_patch_rows,
+        read_h5_features,
         sample_common_rows,
         unique_manifest_rows,
     )
 except ImportError:  # pragma: no cover - supports package-style execution
     from .compute_linear_cka import (
-        coordinate_indices,
-        infer_dataset_key,
-        read_coords,
-        read_feature_rows,
+        aligned_patch_rows,
+        read_h5_features,
         sample_common_rows,
         unique_manifest_rows,
     )
@@ -483,21 +479,15 @@ def main() -> None:
         try:
             slide_rows = rows[rows["slide_id"] == slide_id].set_index("feature_dir")
             paths = {name: Path(str(slide_rows.loc[name, "h5_path"])) for name in feature_dirs}
-            keys = {
-                name: infer_dataset_key(
-                    paths[name],
-                    None if pd.isna(slide_rows.loc[name, "dataset_key"]) else str(slide_rows.loc[name, "dataset_key"]),
-                )
-                for name in feature_dirs
-            }
-            coords = {name: read_coords(paths[name]) for name in feature_dirs}
-            common_coords, aligned_indices = coordinate_indices(coords)
+            keys, common_coords, aligned_indices = aligned_patch_rows(
+                paths, slide_rows["dataset_key"].dropna().to_dict(), slide_id=slide_id
+            )
             sampled_indices = sample_common_rows(
                 len(common_coords), aligned_indices, args.max_patches, args.seed, slide_id
             )
             ranked = {}
             for name in feature_dirs:
-                features = read_feature_rows(paths[name], keys[name], sampled_indices[name])
+                features = read_h5_features(paths[name], keys[name], sampled_indices[name])
                 ranked[name] = rank_features(features)
 
             for encoder_a, encoder_b in encoder_pairs:

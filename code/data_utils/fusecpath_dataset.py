@@ -13,12 +13,11 @@ from __future__ import annotations
 import time
 from typing import Dict, Mapping, Sequence, Tuple
 
-import h5py
 import numpy as np
 import pandas as pd
 import torch
 
-from data_utils.gme_dataset import MultiEncoderSlideDataset, get_dataset_key
+from data_utils.gme_dataset import MultiEncoderSlideDataset
 
 
 def _reduced_view(values: np.ndarray, indices: np.ndarray, dim: int) -> np.ndarray:
@@ -49,7 +48,10 @@ def multiview_representative_indices(
     names = sorted(features)
     if not names:
         raise ValueError("FuseCPath requires at least one encoder view.")
-    n_patches = min(int(features[name].shape[0]) for name in names)
+    counts = {name: int(features[name].shape[0]) for name in names}
+    if len(set(counts.values())) != 1:
+        raise ValueError(f"FuseCPath candidate arrays must already be aligned: {counts}")
+    n_patches = counts[names[0]]
     if n_patches <= 0:
         raise ValueError("FuseCPath received an empty patch bag.")
     target = max(1, int(n_clusters)) * max(1, int(patches_per_cluster))
@@ -123,27 +125,8 @@ class FuseCPathSlideDataset(MultiEncoderSlideDataset):
         fusecpath_seed: int = 42,
         **kwargs,
     ) -> None:
-        # The offline runner passes the selected encoder names to every
-        # dataset.  ``gme_dataset`` predates that argument, so consume it here
-        # and apply the same subset before patch selection.
-        requested_encoders = kwargs.pop("encoder_names", None)
         kwargs["max_patches"] = 0
         super().__init__(*args, **kwargs)
-        if requested_encoders is not None:
-            requested = [str(name) for name in requested_encoders]
-            missing = sorted(set(requested) - set(self.encoder_names))
-            if missing:
-                raise ValueError(f"FuseCPath encoders are missing from the manifest: {missing}")
-            self.encoder_names = requested
-            for slide_id, rows in list(self.slide_rows.items()):
-                filtered = rows[rows["feature_dir"].astype(str).isin(self.encoder_names)].copy()
-                if set(filtered["feature_dir"].astype(str)) == set(self.encoder_names):
-                    self.slide_rows[slide_id] = filtered
-                else:
-                    del self.slide_rows[slide_id]
-            self.slide_ids = sorted(self.slide_rows)
-            if not self.slide_ids:
-                raise RuntimeError("FuseCPath encoder filtering removed all usable slides.")
         self.fusecpath_clusters = int(fusecpath_clusters)
         self.fusecpath_patches_per_cluster = int(fusecpath_patches_per_cluster)
         self.fusecpath_max_candidates = int(fusecpath_max_candidates)
@@ -153,44 +136,16 @@ class FuseCPathSlideDataset(MultiEncoderSlideDataset):
 
     def __getitem__(self, idx: int) -> Tuple[Dict[str, torch.Tensor], int, str]:
         slide_id = self.slide_ids[int(idx)]
-        rows = self.slide_rows[slide_id]
-        # Read only an evenly spaced candidate subset for clustering.  The
-        # original implementation materializes every patch; doing this lazily
-        # keeps the comparison practical for WSI bags with tens of thousands
-        # of patches while preserving the same multi-view selection contract.
-        specs = {}
-        min_patches = None
-        for _, row in rows.iterrows():
-            name = str(row["feature_dir"])
-            path = str(row["h5_path"])
-            key = str(row["dataset_key"]) if "dataset_key" in row and not pd.isna(row["dataset_key"]) else None
-            if key is None:
-                key = get_dataset_key(Path(path))
-            with h5py.File(path, "r") as handle:
-                n_patches = int(handle[key].shape[0])
-            specs[name] = (path, key, n_patches)
-            min_patches = n_patches if min_patches is None else min(min_patches, n_patches)
-        if min_patches is None or min_patches <= 0:
-            raise ValueError(f"{slide_id}: no usable patch features for FuseCPath")
-        target = max(1, self.fusecpath_clusters) * max(1, self.fusecpath_patches_per_cluster)
-        candidate_count = min(min_patches, max(self.fusecpath_max_candidates, target))
-        candidate_indices = np.linspace(0, min_patches - 1, candidate_count, dtype=np.int64)
-
-        def read_rows(path: str, key: str, indices: np.ndarray) -> np.ndarray:
-            unique, inverse = np.unique(np.asarray(indices, dtype=np.int64), return_inverse=True)
-            with h5py.File(path, "r") as handle:
-                values = np.asarray(handle[key][unique], dtype=np.float32)
-            return values[inverse]
-
-        candidate_features = {
-            name: read_rows(path, key, candidate_indices)
-            for name, (path, key, _) in specs.items()
-        }
         if slide_id not in self._selection_cache:
+            _, _, n_patches = self._patch_layout(slide_id)
+            target = max(1, self.fusecpath_clusters) * max(1, self.fusecpath_patches_per_cluster)
+            candidate_count = min(n_patches, max(self.fusecpath_max_candidates, target))
+            candidate_indices = np.linspace(0, n_patches - 1, candidate_count, dtype=np.int64)
+            candidate_features = self._read_aligned(slide_id, candidate_indices)
             started = time.perf_counter()
             print(
                 f"[FuseCPath] selecting representatives for {slide_id} "
-                f"({candidate_count} candidates, {len(specs)} views)...",
+                f"({candidate_count} candidates, {len(candidate_features)} views)...",
                 flush=True,
             )
             selected_positions = multiview_representative_indices(
@@ -208,9 +163,7 @@ class FuseCPathSlideDataset(MultiEncoderSlideDataset):
                 flush=True,
             )
         indices = self._selection_cache[slide_id]
-        selected = {
-            name: torch.from_numpy(read_rows(path, key, indices))
-            for name, (path, key, _) in specs.items()
-        }
+        selected = {name: torch.from_numpy(values)
+                    for name, values in self._read_aligned(slide_id, indices).items()}
         label = int(self.clinical.loc[slide_id, self.label_col])
         return selected, label, slide_id
