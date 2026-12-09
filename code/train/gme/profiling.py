@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import time
-from pathlib import Path
-from typing import Dict, Mapping, Sequence, Tuple
+from typing import Dict, List, Mapping, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -20,36 +19,14 @@ def move_features(features: Mapping[str, torch.Tensor], device: torch.device) ->
 
 
 class GMEProfileWrapper(nn.Module):
-    """Traceable online inference with attribution supplied offline."""
-
-    def __init__(
-        self,
-        model: GMEModel,
-        encoder_names: Sequence[str],
-        use_student_router: bool = False,
-    ):
+    """Profile the selected mean-fusion or embedding-router prediction path."""
+    def __init__(self, model, encoder_names):
         super().__init__()
         self.model = model
         self.encoder_names = list(encoder_names)
-        self.use_student_router = bool(use_student_router)
 
-    def forward(self, *feature_tensors: torch.Tensor) -> torch.Tensor:
-        if self.use_student_router:
-            raw_features = {
-                name: tensor
-                for name, tensor in zip(self.encoder_names, feature_tensors)
-            }
-            projected = self.model.project(raw_features)
-            routed = self.model.route_with_student(projected)
-            logits, _ = self.model.classifier(routed.fused)
-            return logits
-        attribution_scores = feature_tensors[-1]
-        raw_features = {
-            name: tensor for name, tensor in zip(self.encoder_names, feature_tensors[:-1])
-        }
-        projected = self.model.project(raw_features)
-        routed = self.model.route_with_scores(projected, attribution_scores)
-        logits, _ = self.model.classifier(routed.fused)
+    def forward(self, *feature_tensors):
+        logits, _, _ = self.model(dict(zip(self.encoder_names, feature_tensors)))
         return logits
 
 
@@ -75,23 +52,8 @@ def collect_profile_inputs(
     return samples
 
 
-def profile_sample_tuples(
-    samples: Sequence[Mapping[str, torch.Tensor]],
-    encoder_names: Sequence[str],
-    attribution_scores: Sequence[torch.Tensor] | None = None,
-) -> List[Tuple[torch.Tensor, ...]]:
-    feature_tuples = [
-        tuple(raw_features[name] for name in encoder_names)
-        for raw_features in samples
-    ]
-    if attribution_scores is None:
-        return feature_tuples
-    if len(feature_tuples) != len(attribution_scores):
-        raise ValueError("Profile samples and offline routing inputs must have the same length.")
-    return [
-        features + (scores,)
-        for features, scores in zip(feature_tuples, attribution_scores)
-    ]
+def profile_sample_tuples(samples, encoder_names):
+    return [tuple(features[name] for name in encoder_names) for features in samples]
 
 
 def estimate_fvcore_flops(wrapper: nn.Module, samples: Sequence[Tuple[torch.Tensor, ...]]) -> float:
@@ -160,44 +122,14 @@ def profile_gme_efficiency(
     model: GMEModel,
     dataset: MultiEncoderSlideDataset,
     device: torch.device,
-    baselines: Mapping[str, Mapping[str, torch.Tensor]],
-    replacement_strategy: str,
-    gaussian_std_scale: float,
     profile_samples: int,
     profile_warmup: int,
     profile_repeat: int,
-    use_student_router: bool = False,
 ) -> Dict[str, float]:
     parameters = count_parameters(model)
     raw_samples = collect_profile_inputs(dataset, torch.device("cpu"), profile_samples)
-    # Attribution is an offline preprocessing product and is deliberately
-    # computed before FLOPs/timing.  The reported inference_time measures the
-    # same online boundary as fusion baselines: projection + fusion/router +
-    # classifier.
-    was_training = model.training
-    model.eval()
-    with torch.no_grad():
-        offline_scores = []
-        if not use_student_router:
-            for raw_features in raw_samples:
-                projected = model.project(move_features(raw_features, device))
-                routing_scores, _, _ = model.intervention_attribution(
-                    projected=projected,
-                    baselines=baselines,
-                    replacement_strategy=replacement_strategy,
-                    gaussian_std_scale=gaussian_std_scale,
-                    compute_interactions=False,
-                )
-                offline_scores.append(routing_scores.detach().cpu())
-    model.train(was_training)
-    profile_inputs = (
-        profile_sample_tuples(raw_samples, model.encoder_names)
-        if use_student_router
-        else profile_sample_tuples(raw_samples, model.encoder_names, offline_scores)
-    )
-    wrapper = GMEProfileWrapper(
-        model, model.encoder_names, use_student_router=use_student_router
-    ).to(device)
+    profile_inputs = profile_sample_tuples(raw_samples, model.encoder_names)
+    wrapper = GMEProfileWrapper(model, model.encoder_names).to(device)
     memory = measure_peak_gpu_memory(wrapper, profile_inputs, device, profile_warmup, profile_repeat)
     profile_inputs = [tuple(tensor.to(device) for tensor in sample) for sample in profile_inputs]
     flops = estimate_fvcore_flops(wrapper, profile_inputs)

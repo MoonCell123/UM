@@ -1,5 +1,4 @@
-"""Attribution-only routing weights and fusion for GME middle fusion.
-"""
+"""Embedding-based routing and weighted fusion."""
 
 from __future__ import annotations
 
@@ -16,28 +15,15 @@ TensorDict = Mapping[str, torch.Tensor]
 
 @dataclass
 class RoutingOutput:
-    """Container returned by DualConsistencyRouter.forward."""
+    """Predicted encoder weights and fused features."""
 
     fused: torch.Tensor
     weights: torch.Tensor
     adaptive_fused: torch.Tensor
     combined_scores: torch.Tensor
-    normalized_attribution: torch.Tensor
-    attribution_range: torch.Tensor
+    score_range: torch.Tensor
     tau: torch.Tensor
     encoder_names: Sequence[str]
-
-
-def minmax_with_global_stats(
-    scores: torch.Tensor,
-    minimum: torch.Tensor,
-    maximum: torch.Tensor,
-    eps: float = 1e-8,
-) -> torch.Tensor:
-    """Min-max normalize scores with train-set-level scalar statistics."""
-    minimum = minimum.to(device=scores.device, dtype=scores.dtype)
-    maximum = maximum.to(device=scores.device, dtype=scores.dtype)
-    return (scores - minimum) / (maximum - minimum).clamp_min(eps)
 
 
 def stack_feature_dict(
@@ -68,40 +54,6 @@ def stack_feature_dict(
     return torch.stack(tensors, dim=-2), names
 
 
-def stack_score_dict(
-    scores_by_encoder: Mapping[str, torch.Tensor],
-    encoder_names: Sequence[str],
-) -> torch.Tensor:
-    """Stack score tensors into shape [..., M] using encoder order."""
-    missing = [name for name in encoder_names if name not in scores_by_encoder]
-    if missing:
-        raise KeyError(f"Missing encoder scores: {missing}")
-
-    tensors = [scores_by_encoder[name] for name in encoder_names]
-    first_shape = tensors[0].shape
-    for name, tensor in zip(encoder_names, tensors):
-        if tensor.shape != first_shape:
-            raise ValueError(
-                "All score tensors must have the same shape. "
-                f"Expected {tuple(first_shape)}, got {tuple(tensor.shape)} for {name}."
-            )
-    return torch.stack(tensors, dim=-1)
-
-
-def ensure_score_tensor(
-    scores: torch.Tensor | Mapping[str, torch.Tensor],
-    encoder_names: Sequence[str],
-) -> torch.Tensor:
-    """Accept either already-stacked [..., M] scores or encoder score dicts."""
-    if isinstance(scores, torch.Tensor):
-        if scores.shape[-1] != len(encoder_names):
-            raise ValueError(
-                f"Expected score last dim={len(encoder_names)}, got {scores.shape[-1]}"
-            )
-        return scores
-    return stack_score_dict(scores, encoder_names)
-
-
 def _expand_weights_for_stacked_features(weights: torch.Tensor, stacked_features: torch.Tensor) -> torch.Tensor:
     """Broadcast weights to match stacked feature shape [..., M, D]."""
     if weights.shape[-1] != stacked_features.shape[-2]:
@@ -130,7 +82,7 @@ def dual_consistency_fusion(
     weights: torch.Tensor,
     encoder_names: Iterable[str] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, list[str]]:
-    """Fuse projected encoder embeddings with attribution-derived weights."""
+    """Fuse projected encoder embeddings with predicted weights."""
     stacked_features, names = stack_feature_dict(features_by_encoder, encoder_names)
     expanded_weights = _expand_weights_for_stacked_features(weights, stacked_features)
 
@@ -138,111 +90,10 @@ def dual_consistency_fusion(
     return adaptive_fused, adaptive_fused, names
 
 
-class DualConsistencyRouter(nn.Module):
-    """Fuse multi-encoder embeddings using attribution-only routing scores."""
-
-    def __init__(
-        self,
-        routing_temperature: float = 0.5,
-        routing_logit_scale: float = 1.0,
-        eps: float = 1e-8,
-    ):
-        super().__init__()
-        if routing_temperature <= 0:
-            raise ValueError("routing_temperature must be positive.")
-        self.routing_temperature = float(routing_temperature)
-        self.routing_logit_scale = float(routing_logit_scale)
-        self.eps = float(eps)
-        self.register_buffer("attribution_min", torch.tensor(0.0))
-        self.register_buffer("attribution_max", torch.tensor(1.0))
-        self.register_buffer("score_stats_count", torch.tensor(0, dtype=torch.long))
-
-    def set_score_stats(
-        self,
-        attribution_min: torch.Tensor | float,
-        attribution_max: torch.Tensor | float,
-        count: int,
-    ) -> None:
-        """Store train-set-level statistics used to normalize routing scores."""
-        device = self.attribution_min.device
-        self.attribution_min.copy_(torch.as_tensor(attribution_min, device=device, dtype=self.attribution_min.dtype))
-        self.attribution_max.copy_(torch.as_tensor(attribution_max, device=device, dtype=self.attribution_max.dtype))
-        self.score_stats_count.copy_(torch.as_tensor(int(count), device=device, dtype=self.score_stats_count.dtype))
-
-    def get_score_stats(self) -> Dict[str, float]:
-        """Return train-set-level routing score normalization statistics."""
-        return {
-            "attribution_min": float(self.attribution_min.detach().cpu().item()),
-            "attribution_max": float(self.attribution_max.detach().cpu().item()),
-            "count": int(self.score_stats_count.detach().cpu().item()),
-        }
-
-    def get_routing_stats(self) -> Dict[str, float]:
-        """Return scalar routing parameters for logging/visualization."""
-        stats = self.get_score_stats()
-        stats["routing_temperature"] = float(self.routing_temperature)
-        stats["routing_logit_scale"] = float(self.routing_logit_scale)
-        return stats
-
-    def compute_weights(
-        self,
-        attribution_scores: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Compute routing weights from attribution logits.
-        """
-        norm_attr = minmax_with_global_stats(
-            attribution_scores,
-            minimum=self.attribution_min,
-            maximum=self.attribution_max,
-            eps=self.eps,
-        ).clamp(0.0, 1.0)
-        c_range = (norm_attr.amax(dim=-1) - norm_attr.amin(dim=-1)).clamp(0.0, 1.0)
-        tau_min = 0.3
-        tau_max = 0.6
-        # inverse num of tau
-        tau = torch.clamp_min(tau_max / (1.0 + c_range), tau_min)
-        combined = norm_attr / tau.unsqueeze(-1)
-        weights = torch.softmax(combined, dim=-1)
-        return weights, combined, norm_attr, c_range, tau
-
-    def forward(
-        self,
-        features_by_encoder: TensorDict,
-        attribution_scores: torch.Tensor | Mapping[str, torch.Tensor],
-        encoder_names: Iterable[str] | None = None,
-    ) -> RoutingOutput:
-        """Compute routing weights and fused representation."""
-        stacked_features, names = stack_feature_dict(features_by_encoder, encoder_names)
-        del stacked_features
-
-        attr = ensure_score_tensor(attribution_scores, names).to(
-            device=next(iter(features_by_encoder.values())).device
-        )
-        weights, combined, norm_attr, c_range, tau = self.compute_weights(attr)
-        fused, adaptive_fused, names = dual_consistency_fusion(
-            features_by_encoder=features_by_encoder,
-            weights=weights,
-            encoder_names=names,
-        )
-
-        return RoutingOutput(
-            fused=fused,
-            weights=weights,
-            adaptive_fused=adaptive_fused,
-            combined_scores=combined,
-            normalized_attribution=norm_attr,
-            attribution_range=c_range,
-            tau=tau,
-            encoder_names=names,
-        )
-
-
 class EmbeddingStudentRouter(nn.Module):
     """Predict encoder fusion weights directly from projected slide embeddings.
 
-    This router is intended to be supervised by frozen teacher-attribution
-    targets during training.  It never consumes labels or intervention scores
-    at inference time.
+    Each encoder is scored from its own slide descriptor only.
     """
 
     def __init__(
@@ -252,7 +103,6 @@ class EmbeddingStudentRouter(nn.Module):
         hidden_dim: int = 64,
         temperature: float = 1.0,
         dropout: float = 0.0,
-        use_consensus: bool = True,
     ):
         super().__init__()
         if not encoder_names:
@@ -263,8 +113,7 @@ class EmbeddingStudentRouter(nn.Module):
             raise ValueError("temperature must be positive.")
         self.encoder_names = list(encoder_names)
         self.temperature = float(temperature)
-        self.use_consensus = bool(use_consensus)
-        router_input_dim = int(feature_dim) * (2 if self.use_consensus else 1)
+        router_input_dim = int(feature_dim)
         self.score_net = nn.Sequential(
             nn.LayerNorm(router_input_dim),
             nn.Linear(router_input_dim, int(hidden_dim)),
@@ -289,11 +138,7 @@ class EmbeddingStudentRouter(nn.Module):
 
     def forward(self, features_by_encoder: TensorDict) -> RoutingOutput:
         means = self._slide_means(features_by_encoder)
-        if self.use_consensus:
-            consensus = means.mean(dim=0, keepdim=True).expand_as(means)
-            router_input = torch.cat([means, consensus], dim=-1)
-        else:
-            router_input = means
+        router_input = means
         scores = self.score_net(router_input).squeeze(-1)
         scores = scores + self.encoder_bias
         weights = torch.softmax(scores / self.temperature, dim=-1)
@@ -308,8 +153,7 @@ class EmbeddingStudentRouter(nn.Module):
             weights=weights,
             adaptive_fused=adaptive_fused,
             combined_scores=scores,
-            normalized_attribution=weights,
-            attribution_range=score_range,
+            score_range=score_range,
             tau=scores.new_tensor([self.temperature]),
             encoder_names=names,
         )
