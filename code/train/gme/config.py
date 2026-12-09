@@ -22,7 +22,6 @@ DEFAULT_FEATURE_DIRS = [
     "features_hoptimus0",
 ]
 PATH_ARGS = ("manifest", "manifest_dir", "output_dir", "run_dir")
-WORKFLOW_MODES = ("fusion_only", "analysis_only", "fusion_and_analysis")
 
 
 def load_config_file(config_path: Path | None) -> Dict[str, object]:
@@ -77,25 +76,12 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Exact output directory for this run. Overrides --output-dir/--experiment-name timestamp layout.",
     )
-    parser.add_argument(
-        "--workflow-mode",
-        choices=WORKFLOW_MODES,
-        default="fusion_only",
-        help="Workflow launcher mode. train_gme.py itself only accepts fusion_only.",
-    )
-    parser.add_argument(
-        "--analysis-source-run-dir",
-        type=Path,
-        default=None,
-        help="Existing GME run directory used by the analysis_only workflow.",
-    )
     parser.add_argument("--folds", type=int, nargs="*", default=None, help="Fold ids to run. Default: all folds.")
     parser.add_argument(
         "--training-protocol",
-        choices=["nested_refit", "fixed_split_no_refit"],
-        default="nested_refit",
+        choices=["fixed_split_no_refit"],
+        default="fixed_split_no_refit",
         help=(
-            "'nested_refit' selects an epoch on inner validation and retrains on all outer-train data. "
             "'fixed_split_no_refit' evaluates the selected inner checkpoint directly on outer-test."
         ),
     )
@@ -143,83 +129,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--lr-stage2", type=float, default=1e-4)
     parser.add_argument("--weight-decay", type=float, default=1e-3)
     parser.add_argument("--grad-clip", type=float, default=5.0)
-    parser.add_argument("--replacement-strategy", choices=["mean", "zero", "gaussian"], default="mean")
-    parser.add_argument("--gaussian-std-scale", type=float, default=1.0)
-    parser.add_argument(
-        "--attribution-target",
-        choices=["predicted_class", "class_1"],
-        default="predicted_class",
-        help=(
-            "Logit-margin direction used by intervention attribution. "
-            "'predicted_class' explains the current mean-fusion decision; "
-            "'class_1' uses z1-z0 for every sample."
-        ),
-    )
-    parser.add_argument(
-        "--routing-temperature",
-        type=float,
-        default=0.5,
-        help="Temperature for attribution gate logits. Smaller values make routing more selective.",
-    )
-    parser.add_argument(
-        "--routing-logit-scale",
-        type=float,
-        default=1.0,
-        help="Scale applied to normalized attribution before softmax routing.",
-    )
-    parser.add_argument(
-        "--routing-mode",
-        choices=["online_attribution", "teacher_student"],
-        default="online_attribution",
-        help="Use existing online attribution routing or frozen-teacher router distillation.",
-    )
     parser.add_argument(
         "--teacher-epochs",
         type=int,
         default=20,
-        help="Maximum Stage-1 mean-fusion epochs; always trained as a candidate in teacher_student mode.",
+        help="Maximum Stage-1 epochs when mean_fusion_warm_start is enabled.",
     )
     parser.add_argument("--teacher-patience", type=int, default=5)
     parser.add_argument("--teacher-lr", type=float, default=1e-4)
-    parser.add_argument(
-        "--mean-fusion-warm-start",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help=(
-            "Initialize the Stage-2 student from the trained mean-fusion teacher. "
-            "Disable for the warm-start ablation."
-        ),
-    )
-    parser.add_argument(
-        "--teacher-distill-weight",
-        type=float,
-        default=0.5,
-        help=(
-            "KL loss weight matching student router weights to frozen teacher attribution. "
-            "Set to 0 to skip teacher-target/LOO construction and KL lookup."
-        ),
-    )
-    parser.add_argument(
-        "--teacher-kl-loss-ratio",
-        type=float,
-        default=0.1,
-        help=(
-            "Maximum weighted KL / classification-loss ratio per sample. "
-            "Set to 0 to disable the cap."
-        ),
-    )
-    parser.add_argument(
-        "--teacher-target-temperature",
-        type=float,
-        default=1.0,
-        help="Temperature converting normalized true-label LOO scores into teacher router targets.",
-    )
-    parser.add_argument(
-        "--teacher-target-clip",
-        type=float,
-        default=3.0,
-        help="Symmetric clip applied after per-slide teacher attribution z-scoring.",
-    )
     parser.add_argument(
         "--student-router-hidden-dim",
         type=int,
@@ -233,19 +150,10 @@ def parse_args() -> argparse.Namespace:
         help="Softmax temperature used by the embedding-only student router.",
     )
     parser.add_argument(
-        "--student-router-use-consensus",
+        "--mean-fusion-warm-start",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help=(
-            "Condition student routing on each encoder's slide descriptor and the "
-            "cross-encoder consensus descriptor. Disable for the no-consensus ablation."
-        ),
-    )
-    parser.add_argument(
-        "--teacher-freeze-projection",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Keep student projections fixed to the teacher feature space during distillation.",
+        help="Train Stage 1 and transfer projector/classifier; disable to train Stage 2 alone from scratch.",
     )
 
     parser.add_argument(
@@ -260,19 +168,10 @@ def parse_args() -> argparse.Namespace:
         default=0,
         help="Optional deterministic patch cap during validation. 0 means use all patches.",
     )
-    parser.add_argument(
-        "--baseline-max-patches",
-        type=int,
-        default=0,
-        help="Optional patch cap when building train replacement baselines. 0 means use all train patches.",
-    )
     parser.add_argument("--profile-samples", type=int, default=3, help="Validation WSIs used for FLOPs/time profiling. 0 disables FLOPs/time profiling.")
     parser.add_argument("--profile-warmup", type=int, default=1, help="Warmup forward passes before timing.")
     parser.add_argument("--profile-repeat", type=int, default=3, help="Timed repeats per profiled WSI.")
     parser.add_argument("--save-fused-h5", action="store_true", help="Export validation fused h5 embeddings.")
-    # Backward-compatible no-op arguments for older config files.
-    parser.add_argument("--skip-routing-lambda-analysis", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--strict-routing-lambda-analysis", action="store_true", help=argparse.SUPPRESS)
     config = load_config_file(config_args.config)
     if config:
         valid_dests = {action.dest for action in parser._actions}
@@ -289,18 +188,12 @@ def parse_args() -> argparse.Namespace:
         raise ValueError("--inner-val-fraction must be between 0 and 1.")
     if int(args.teacher_epochs) < 1:
         raise ValueError("--teacher-epochs must be at least 1.")
+    if args.stage2_epochs < 1 or args.patience < 1 or args.lr_stage2 <= 0:
+        raise ValueError("stage2_epochs, patience and lr_stage2 must be positive.")
     if int(args.teacher_patience) < 1:
         raise ValueError("--teacher-patience must be at least 1.")
     if float(args.teacher_lr) <= 0.0:
         raise ValueError("--teacher-lr must be positive.")
-    if float(args.teacher_distill_weight) < 0.0:
-        raise ValueError("--teacher-distill-weight must be non-negative.")
-    if float(args.teacher_kl_loss_ratio) < 0.0:
-        raise ValueError("--teacher-kl-loss-ratio must be non-negative.")
-    if float(args.teacher_target_temperature) <= 0.0:
-        raise ValueError("--teacher-target-temperature must be positive.")
-    if float(args.teacher_target_clip) <= 0.0:
-        raise ValueError("--teacher-target-clip must be positive.")
     if int(args.student_router_hidden_dim) < 1:
         raise ValueError("--student-router-hidden-dim must be at least 1.")
     if float(args.student_router_temperature) <= 0.0:
@@ -311,11 +204,8 @@ def parse_args() -> argparse.Namespace:
         raise ValueError("--gnn-hidden-dim must be at least 1.")
     if int(args.gnn_layers) < 1:
         raise ValueError("--gnn-layers must be at least 1.")
-    if args.routing_mode == "teacher_student" and args.training_protocol != "fixed_split_no_refit":
-        raise ValueError(
-            "--routing-mode=teacher_student currently requires "
-            "--training-protocol=fixed_split_no_refit so teacher targets remain train-only."
-        )
+    if args.training_protocol != "fixed_split_no_refit":
+        raise ValueError("Two-stage training requires fixed_split_no_refit.")
     for name in PATH_ARGS:
         value = getattr(args, name, None)
         if value is not None and not isinstance(value, Path):

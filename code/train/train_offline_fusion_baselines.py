@@ -79,12 +79,10 @@ DEFAULT_FEATURE_DIRS = [
     "features_hoptimus0",
 ]
 METHODS = (
-    "multi_fm_abmil",
-    "mean",
+    "no_fusion",
     "concat",
     "cross_attention",
     "gated",
-    "static_global_weight",
     "self_attention",
     "embracenet",
 )

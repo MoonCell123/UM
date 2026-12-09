@@ -6,20 +6,17 @@ feat_base: "Q:/TCGA-BLCA-features/20x_256px_0px_overlap"
 feature_dirs:
   - "features_uni_v1"
   - "features_conch_v15"
-  # - "features_gigapath"
-  # - "features_virchow2"
-  # - "features_hoptimus0"
-  
+  - "features_gigapath"
+  - "features_virchow2"
+  - "features_hoptimus0"
 manifest_dir: "output/Manifests/BLCA_seed42"
 cv_folds: 5
 
 clinical_path: "G:/Fanglun/Project/UM/dataset/BLCA/task.csv"
 output_dir: "G:/Fanglun/Project/UM/output/GME"
 experiment_name: "BLCA"        # UVM or BLCA
-workflow_mode: "fusion_only"  # fusion_only | analysis_only | fusion_and_analysis
-analysis_source_run_dir: null            # analysis_only need fusion result dir
-folds: null     
-training_protocol: "fixed_split_no_refit"  # nested_refit or fixed_split_no_refit; use folds: [1] to train once
+folds: null
+training_protocol: "fixed_split_no_refit"  # use folds: [1] to train once
 seed: 42     # seed 42 2026 2027
 device: "cuda"
 gpu_id: 1
@@ -39,17 +36,13 @@ lr_stage2: 0.0001
 weight_decay: 0.001
 grad_clip: 5.0
 
-routing_mode: "teacher_student"  # online_attribution or teacher_student
 teacher_epochs: 100
-teacher_patience: 5
+teacher_patience: 8
 teacher_lr: 0.0001
-mean_fusion_warm_start: true    # false for ablation
-student_router_use_consensus: false   # false disables consensus in both modes
-teacher_freeze_projection: false
+mean_fusion_warm_start: true
 
 max_patches: 0
 eval_max_patches: 0
-baseline_max_patches: 0
 profile_samples: 10
 profile_warmup: 10
 profile_repeat: 20
